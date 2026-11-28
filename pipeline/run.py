@@ -7,15 +7,30 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from annotate import crop_and_mark, make_placeholder  # noqa: E402
-from frames import build_steps, dedupe_similar_frames, load_events, load_steps, save_steps  # noqa: E402
-from render import render_docx, render_html, render_markdown, render_review  # noqa: E402
+from annotate import crop_and_mark, make_placeholder, mark_manual  # noqa: E402
+from frames import (  # noqa: E402
+    build_steps,
+    dedupe_similar_frames,
+    load_events,
+    load_steps_document,
+    save_steps,
+)
+from render import (  # noqa: E402
+    render_docx,
+    render_html,
+    render_markdown,
+    render_markdown_share,
+    render_review,
+)
 
 
 def clean_page_title(raw: str) -> str:
@@ -32,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shots", required=True, help="截图所在目录")
     parser.add_argument("--out", default="output", help="输出目录，默认 output")
     parser.add_argument("--title", default="", help="教程标题，默认取首个页面标题")
-    parser.add_argument("--format", choices=["md", "docx", "html", "both", "all"], default="md")
+    parser.add_argument("--format", choices=["md", "share", "docx", "html", "both", "all"], default="md",
+                        help="md=常规 Markdown（图在 steps/ 下）；share=单文件 Markdown（图内联，可直接转发）")
     parser.add_argument("--window", type=int, default=1500, help="合并窗口（毫秒）")
     parser.add_argument("--no-dedupe", action="store_true", help="关闭相邻重复帧合并")
     parser.add_argument("--crop-w", type=int, default=680, help="裁剪区宽（物理像素）")
@@ -41,8 +57,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="重复帧灰度差阈值，越小越严格")
     args = parser.parse_args(argv)
 
+    file_title = ""
     if args.steps:
-        steps = load_steps(args.steps)
+        file_title, steps = load_steps_document(args.steps)
         print(f"读入已编辑步骤 {len(steps)} 个")
     elif args.events:
         events = load_events(args.events)
@@ -63,22 +80,52 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = 0
     for step in steps:
-        src_name = step.source or step.image
+        # 复核页换过图时 image 是内联 base64，它比录制时的 source 优先
+        img_name = str(step.image or "")
+        src_name = img_name if img_name.startswith("data:image/") else (step.source or img_name)
+        dst_name = f"{step.index:03d}.png"
+        if src_name.startswith("data:image/"):
+            tmp_path = None
+            try:
+                raw = base64.b64decode(src_name.split(",", 1)[1])
+                tmp_path = Path(tempfile.gettempdir()) / f"at_manual_{step.index}.png"
+                tmp_path.write_bytes(raw)
+                mark_manual(tmp_path, step, steps_dir / dst_name)
+                step.image = dst_name
+                step.placeholder = False
+            except Exception:
+                missing += 1
+                make_placeholder(step, steps_dir / dst_name)
+                step.image = dst_name
+                step.placeholder = True
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+            continue
         src = shots_dir / src_name if src_name else None
         if src is None or not src.exists():
             missing += 1
-            dst_name = f"{step.index:03d}.png"
             make_placeholder(step, steps_dir / dst_name)
             step.image = dst_name
+            step.placeholder = True
             continue
-        dst_name = f"{step.index:03d}.png"
         crop_and_mark(src, step, steps_dir / dst_name,
                       crop_size=(args.crop_w, args.crop_h))
         step.image = dst_name
 
-    title = args.title or clean_page_title(next((s.title for s in steps if s.title), ""))
+    title = (args.title or file_title
+             or clean_page_title(next((s.title for s in steps if s.title), "")))
     md_path = render_markdown(steps, out_dir / "tutorial.md", title)
     print(f"Markdown：{md_path}")
+
+    if args.format in ("share", "all"):
+        share_path = render_markdown_share(
+            steps, out_dir / "tutorial-share.md", title, image_dir=str(steps_dir)
+        )
+        print(f"单文件 Markdown（可直接转发）：{share_path}")
 
     if args.format in ("docx", "both", "all"):
         docx_path = render_docx(steps, out_dir / "tutorial.docx", title)

@@ -90,6 +90,11 @@ def main() -> int:
         problems.append("HTML 导出缺失或标题没写进去")
     if not review_path.exists() or "steps-data" not in review:
         problems.append("复核页 review.html 缺失或未嵌入步骤数据")
+    share_path = out_dir / "tutorial-share.md"
+    if not share_path.exists():
+        problems.append("单文件 Markdown（tutorial-share.md）没有生成")
+    elif "data:image/png;base64" not in share_path.read_text(encoding="utf-8"):
+        problems.append("单文件 Markdown 没有内联截图，转发出去还是裂图")
     if "cv" not in review or "mosaics" not in review:
         problems.append("复核页缺少手动马赛克工具")
     if 'data-act="up"' not in review or 'data-act="down"' not in review:
@@ -100,11 +105,191 @@ def main() -> int:
         problems.append("复核页缺少步骤缩略导航")
     if "boxState" not in review:
         problems.append("复核页缺少可拖动/缩放的红框覆盖层")
+    if 'id="title"' not in review:
+        problems.append("复核页缺少可编辑的整体标题")
+    if 'id="add"' not in review or "addfile" not in review:
+        problems.append("复核页缺少「新增步骤」入口")
+    if 'data-act="replace"' not in review:
+        problems.append("复核页缺少「换图」按钮（缺图步骤补图用）")
+    if "还没有截图" not in review:
+        problems.append("缺图步骤在复核页没有空画布提示")
+    if "title: titleVal" not in review:
+        problems.append("复核页导出的 steps.json 没带上标题")
+    if 'data-act="togglebox"' not in review:
+        problems.append("复核页缺少「红框 开/关」按钮")
+    if 'id="build"' not in review or "/api/build" not in review:
+        problems.append("复核页缺少「保存并生成教程」入口（studio.py 一键成文）")
+    try:
+        import pipeline.studio as studio  # noqa: F401,E402
+
+        if not hasattr(studio, "build_from_steps") or not hasattr(studio, "Handler"):
+            problems.append("studio.py 结构不对，缺 build_from_steps / Handler")
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"studio.py 导入失败：{type(exc).__name__}: {exc}")
+    if "s.box_on = card._boxOn" not in review:
+        problems.append("复核页导出没写 box_on：关掉的红框会被当成默认开")
+    # 复核页导出格式（带标题 + 手工补的内联图）再跑一遍二次成文
+    import base64
+
+    first_shot = sorted(shots_dir.glob("*.png"))[0]
+    b64 = base64.b64encode(first_shot.read_bytes()).decode("ascii")
+    manual_doc = {
+        "title": "复核页标题",
+        "steps": [
+            {"index": 1, "kind": "click", "label": "课程搜索", "text": "点击【课程搜索】",
+             "image": "", "source": "", "box": None, "mosaics": []},
+            {"index": 2, "kind": "manual", "label": "手动添加", "text": "补充：手动插入的一步",
+             "image": "data:image/png;base64," + b64, "source": "", "box": [100, 100, 400, 220]},
+        ],
+    }
+    manual_path = tmp / "manual.json"
+    manual_path.write_text(json.dumps(manual_doc, ensure_ascii=False), encoding="utf-8")
+    out2 = tmp / "out-manual"
+    run_main(["--steps", str(manual_path), "--shots", str(shots_dir),
+              "--out", str(out2), "--format", "md"])
+    md2 = (out2 / "tutorial.md").read_text(encoding="utf-8")
+    if "复核页标题" not in md2:
+        problems.append("steps.json 里的标题没有透传成文")
+    if not (out2 / "steps" / "002.png").exists():
+        problems.append("复核页手动补的内联图没有落成文件")
+    steps2 = json.loads((out2 / "steps.json").read_text(encoding="utf-8"))
+    if not steps2[0].get("placeholder"):
+        problems.append("缺图步骤没标记 placeholder，复核页会误当成有图")
+    if steps2[1].get("box_on") is not False:
+        problems.append("手动补的图没按「默认不画框」处理（应写 box_on=false）")
+
+    # 红框开关：关掉之后，图上只剩左上角序号，不该再有红色边框
+    from PIL import Image
+
+    def _red_pixels(p) -> int:
+        im = Image.open(p).convert("RGB")
+        return sum(1 for r, g, b in im.getdata() if r > 180 and g < 80 and b < 80)
+
+    doc_on = {
+        "title": "红框开关",
+        "steps": [
+            {"index": 1, "kind": "manual", "label": "x", "text": "开了框的一步",
+             "image": "data:image/png;base64," + b64, "source": "",
+             "box": [100, 100, 400, 220], "box_on": True},
+            {"index": 2, "kind": "manual", "label": "x", "text": "关掉框的一步",
+             "image": "data:image/png;base64," + b64, "source": "",
+             "box": [100, 100, 400, 220], "box_on": False},
+        ],
+    }
+    on_path = tmp / "boxon.json"
+    on_path.write_text(json.dumps(doc_on, ensure_ascii=False), encoding="utf-8")
+    out3 = tmp / "out-boxon"
+    run_main(["--steps", str(on_path), "--shots", str(shots_dir),
+              "--out", str(out3), "--format", "md"])
+    red_on = _red_pixels(out3 / "steps" / "001.png")
+    red_off = _red_pixels(out3 / "steps" / "002.png")
+    if red_on <= red_off:
+        problems.append(f"红框开关没生效：开框{red_on}个红像素 vs 关框{red_off}个")
+    if red_off > 1500:
+        problems.append(f"关掉红框后图上仍有大片红色（{red_off} 像素），框没去掉")
+    steps3 = json.loads((out3 / "steps.json").read_text(encoding="utf-8"))
+    if steps3[1].get("box"):
+        problems.append("关掉红框的步骤仍保留了框坐标")
+
+    # 整页快照（nav）默认只标序号；但复核页手动开了框就必须照着画，不能悄悄忽略
+    doc_nav = {
+        "title": "整页快照开关",
+        "steps": [
+            {"index": 1, "kind": "nav", "label": "x", "text": "整页快照 关框",
+             "image": "data:image/png;base64," + b64, "source": "", "box_on": False},
+            {"index": 2, "kind": "nav", "label": "x", "text": "整页快照 开框",
+             "image": "data:image/png;base64," + b64, "source": "", "box_on": True,
+             "box": [150, 120, 480, 300]},
+        ],
+    }
+    nav_path = tmp / "navbox.json"
+    nav_path.write_text(json.dumps(doc_nav, ensure_ascii=False), encoding="utf-8")
+    out4 = tmp / "out-navbox"
+    run_main(["--steps", str(nav_path), "--shots", str(shots_dir),
+              "--out", str(out4), "--format", "md"])
+    if _red_pixels(out4 / "steps" / "002.png") <= _red_pixels(out4 / "steps" / "001.png"):
+        problems.append("整页快照手动打开的红框被忽略，成文时没画出来")
+
     for word in ("登录", "学号", "选课", "提交", "计算机学院"):
         if word not in md:
             problems.append(f"步骤文字缺少【{word}】")
     if "选择【计算机学院】" not in md:
         problems.append("下拉选择文案未写成「选择【选项】」")
+
+    # 输入框里回车提交：单独成一步「在【X】按下 Enter」
+    from pipeline.frames import build_steps  # noqa: E402
+
+    enter_step = build_steps(
+        [{
+            "type": "key", "url": "u", "tag": "input", "label": "搜索框", "value": "Enter",
+            "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1,
+        }]
+    )[0]
+    if enter_step.action_text != "在【搜索框】按下 Enter":
+        problems.append(f"回车提交文案不对：{enter_step.action_text}")
+
+    # 文件选择框：只写文件名，不能出现 C:\fakepath\
+    file_step = build_steps(
+        [{
+            "type": "input", "url": "u", "tag": "file", "label": "上传作业框", "value": "作业.pdf",
+            "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1,
+        }]
+    )[0]
+    if "作业.pdf" not in file_step.action_text or "fakepath" in file_step.action_text:
+        problems.append(f"文件选择文案不对：{file_step.action_text}")
+
+    # 选完文件浏览器还会补一条 C:\fakepath\xxx 的 input 事件，不能让它把文案改回"输入内容"
+    file_pair = build_steps([
+        {"type": "input", "url": "u", "tag": "file", "label": "上传作业文件", "value": "steps.json",
+         "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1},
+        {"type": "input", "url": "u", "tag": "input", "label": "上传作业文件",
+         "value": "C:\\fakepath\\steps.json", "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 401},
+    ])
+    if (
+        len(file_pair) != 1
+        or "fakepath" in file_pair[0].action_text
+        or "steps.json" not in file_pair[0].action_text
+    ):
+        problems.append(f"文件选择框被假路径污染：{[s.action_text for s in file_pair]}")
+
+    # 回车后浏览器补的"点击提交按钮"和 input change 只是回声，不能多出两步
+    echo_steps = build_steps([
+        {"type": "key", "url": "u", "tag": "input", "label": "搜索框", "value": "Enter",
+         "x": 40, "y": 20, "w": 300, "h": 30, "dpr": 1, "ts": 100, "shot": "a.png"},
+        {"type": "click", "url": "u", "tag": "button", "label": "搜索",
+         "x": 360, "y": 20, "w": 60, "h": 30, "dpr": 1, "ts": 101, "shot": "b.png"},
+        {"type": "input", "url": "u", "tag": "input", "label": "搜索框", "value": "软工",
+         "x": 40, "y": 20, "w": 300, "h": 30, "dpr": 1, "ts": 101, "shot": "c.png"},
+    ])
+    if len(echo_steps) != 1 or "按下 Enter" not in echo_steps[0].action_text:
+        tail = echo_steps[0].action_text if echo_steps else ""
+        problems.append(f"回车回声没合干净：{len(echo_steps)} 步 / {tail}")
+
+    # 带空格的中文标题不能被当成"容器拼接文案"退回成「链接」
+    title_step = build_steps([{
+        "type": "click", "url": "u", "tag": "a", "label": "软件工程实践 · 课程主页",
+        "x": 1, "y": 1, "w": 100, "h": 20, "dpr": 1, "ts": 1,
+    }])[0]
+    if "软件工程实践" not in title_step.action_text:
+        problems.append(f"带空格标题被误判成聚合文案：{title_step.action_text}")
+
+    # 录制开头别的标签页恰好加载完会冒出一条无截图、tabId 只出现一次的导航，不是用户操作
+    stray = build_steps([
+        {"type": "nav", "url": "http://other/", "title": "无关页面", "tabId": 9,
+         "x": 0, "y": 0, "w": 0, "h": 0, "dpr": 1, "ts": 100},
+        {"type": "click", "url": "http://site/", "tag": "input", "label": "课程搜索", "tabId": 8,
+         "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 200, "shot": "a.png"},
+    ])
+    if any(s.kind == "nav" for s in stray):
+        problems.append(f"录制开头的无关导航仍然成步：{len(stray)} 步")
+
+    # placeholder 写成整句操作提示时退回通用名字，别把整句塞进文案
+    hint_step = build_steps([{
+        "type": "input", "url": "u", "tag": "input", "label": "在这里输入，然后按 Enter",
+        "value": "软工", "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1,
+    }])[0]
+    if "在这里输入" in hint_step.action_text:
+        problems.append(f"操作提示句没退回通用名字：{hint_step.action_text}")
 
     # 输入类内容必须不泄露具体填写值
     from pipeline.frames import build_steps  # noqa: E402
@@ -273,7 +458,7 @@ def main() -> int:
             print(" -", p)
         return 1
 
-    print("PASS：5 步骤 + 5 张标注图，Markdown / HTML / 复核页 / 下拉文案 / 红框回写校验通过")
+    print("PASS：5 步骤 + 5 张标注图，Markdown（含单文件版）/ HTML / 复核页 / 回车与文件文案 / 红框回写校验通过")
     return 0
 
 

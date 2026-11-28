@@ -42,6 +42,37 @@ def _img_data_uri(path: Path) -> str:
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
+def render_markdown_share(steps, out_path: str | Path, title: str, image_dir: str = "steps") -> Path:
+    """单文件 Markdown：截图以 base64 内联，转发这一个 .md 就能看到图。
+
+    普通 tutorial.md 引用的是 steps/ 下的相对路径，单发出去图全裂；
+    要分享就用这个文件（体积大一些，换来"一个文件走天下"）。
+    """
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    image_dir = Path(image_dir)
+
+    lines = [f"# {title}", ""]
+    lines.append(f"> 共 {len(steps)} 个步骤 · 生成于 {datetime.now():%Y-%m-%d %H:%M}")
+    lines.append("> 单文件版：截图已内联在本文件里，可直接转发给他人")
+    lines.append("")
+
+    for step in steps:
+        lines.append(f"## {step.index}. {step.action_text}")
+        lines.append("")
+        uri = _img_data_uri(image_dir / step.image) if step.image else ""
+        if uri:
+            lines.append(f"![步骤 {step.index}]({uri})")
+        elif step.image:
+            lines.append(f"> 缺少对应截图（{step.image}）")
+        else:
+            lines.append("> 缺少对应截图")
+        lines.append("")
+
+    out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return out_path
+
+
 def render_html(steps, out_path: str | Path, title: str, image_dir: str = "steps") -> Path:
     """导出单文件静态 HTML：图片内联成 data URI，不依赖 steps/ 目录。"""
     out_path = Path(out_path)
@@ -146,7 +177,14 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
   body {{ margin: 0; background: #f3f4f6; color: #1f2937;
          font-family: "Microsoft YaHei", system-ui, sans-serif; }}
   main {{ max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }}
-  h1 {{ font-size: 28px; margin: 0 0 8px; }}
+  .title {{ display: block; width: 100%; box-sizing: border-box;
+           font-size: 28px; font-weight: 700; font-family: inherit;
+           color: #1f2937; background: transparent; border: 1px dashed transparent;
+           border-radius: 8px; padding: 2px 6px; margin: 0 0 8px; }}
+  .title:hover {{ border-color: #d1d5db; }}
+  .title:focus {{ border-color: #d93025; background: #fff; outline: none; }}
+  .ghost {{ background: #fff; color: #374151; border: 1px solid #d1d5db; }}
+  .ghost:hover {{ background: #f3f4f6; }}
   .meta {{ color: #6b7280; margin: 0 0 20px; }}
   .toolbar {{ display: flex; align-items: center; gap: 14px; margin-bottom: 24px;
              flex-wrap: wrap; }}
@@ -183,7 +221,8 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
   .mbar {{ display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }}
   .mbar button {{ background: #374151; padding: 5px 12px; font-size: 13px; border-radius: 6px; }}
   .mbar button:hover {{ background: #1f2937; }}
-  .mbar button.boxedit.active {{ background: #d93025; }}
+  .mbar button.active {{ background: #d93025; }}
+  .mbar button[data-act="togglebox"]:not(.active) {{ background: #6b7280; }}
   .mbar button:disabled {{ background: #9ca3af; cursor: not-allowed; opacity: .8; }}
   .mcount {{ color: #374151; font-size: 13px; }}
   .mtip {{ color: #9ca3af; font-size: 12px; }}
@@ -203,15 +242,25 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
   .chip.suspect {{ border-color: #f59e0b; }}
   .chip .cdot {{ position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px;
                 border-radius: 50%; background: #374151; }}
+  .btip {{ display: block; margin-top: 6px; font-size: 13px; color: #374151; }}
+  .btip.ok {{ color: #15803d; }}
+  .btip.bad {{ color: #b91c1c; }}
+  .btip code {{ background: #eef0f3; padding: 1px 5px; border-radius: 4px; }}
 </style>
 </head>
 <body>
 <main>
-  <h1>复核 · {escape(title)}</h1>
-  <p class="meta">共 {len(steps)} 个步骤 · 删除多余步骤、修改说明文字；需要隐藏的内容在图上拖框打码，导出 steps.json 后二次成文</p>
+  <input id="title" class="title" type="text" value="{escape(title)}" placeholder="教程标题">
+  <p class="meta">共 {len(steps)} 个步骤 · 改标题、删步、调红框和打码都在这页做；改完点「保存并生成教程」直接重跑（需 studio.py 在跑），也可以导出 steps.json 再跑 run.py</p>
   <div class="toolbar">
-    <button id="export" type="button">导出修改后的 steps.json</button>
-    <span class="tip">导出后重新运行：python pipeline/run.py --steps steps.json --shots 截图目录 --out output</span>
+    <button id="build" type="button">保存并生成教程</button>
+    <button id="export" type="button" class="ghost">导出 steps.json</button>
+    <button id="add" type="button" class="ghost">＋ 新增步骤</button>
+    <input id="addfile" type="file" accept="image/*" hidden>
+    <span class="tip">「保存并生成教程」需要本地服务在旁边跑：<code>python pipeline\\studio.py --shots "截图目录"</code><br>
+      没有服务时用「导出 steps.json」，再跑 python pipeline/run.py --steps steps.json --shots "截图目录" --out output<br>
+      --shots 要指向<b>录制时 events.json 旁边那个截图目录</b>（例如 E:\\auto-tutorial），不是输出的 steps\\ 文件夹，否则会报「找不到对应截图」</span>
+    <span id="buildtip" class="btip"></span>
   </div>
   <nav id="toc"></nav>
   <div id="cards"></div>
@@ -221,26 +270,37 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
 const data = JSON.parse(document.getElementById('steps-data').textContent);
 const box = document.getElementById('cards');
 const IMG = "{escape(image_dir)}";
+const ORIGINAL_TITLE = {json.dumps(title, ensure_ascii=False)};
 let dragCard = null;
 
-data.forEach((s, i) => {{
+function srcOf(name) {{
+  if (!name) return '';
+  return /^data:/i.test(name) ? name : IMG + '/' + name;
+}}
+
+data.forEach((s, i) => addCard(s, i));
+
+function addCard(s, i) {{
   const card = document.createElement('article');
   card.className = 'card' + (s.suspect ? ' suspect' : '');
   card.dataset.idx = i;
-  const hasImage = Boolean(s.image);
+  // 缺图占位图不算"有图"：给空画布 + 可调的初始框，用户点「换图」补真图
+  const hasImage = Boolean(s.image) && !s.placeholder;
 
-  const viewer = hasImage
-    ? '<div class="viewer">' +
-        '<div class="mbar">' +
-          '<button type="button" data-act="boxedit">✥ 调整红框</button>' +
-          '<button type="button" data-act="undo">撤销马赛克</button>' +
-          '<button type="button" data-act="clear">清空马赛克</button>' +
-          '<span class="mcount">马赛克 0 块</span>' +
-          '<span class="mtip">拖红框移动 · 右下角白点缩放 · 空白处拖框打码</span>' +
-        '</div>' +
-        '<canvas class="cv"></canvas>' +
-      '</div>'
-    : '<p class="hint">缺少对应截图</p>';
+  const viewer =
+    '<div class="viewer">' +
+      '<div class="mbar">' +
+        '<button type="button" data-act="togglebox">红框：开</button>' +
+        '<button type="button" data-act="boxedit">✥ 调整红框</button>' +
+        '<button type="button" data-act="replace">换图</button>' +
+        '<button type="button" data-act="undo">撤销马赛克</button>' +
+        '<button type="button" data-act="clear">清空马赛克</button>' +
+        '<span class="mcount">马赛克 0 块</span>' +
+        '<span class="mtip">拖红框移动 · 右下角白点缩放 · 空白处拖框打码</span>' +
+      '</div>' +
+      '<canvas class="cv"></canvas>' +
+    '</div>' +
+    (hasImage ? '' : '<p class="hint">缺少对应截图：可以点「换图」补一张，需要标位置时打开红框</p>');
 
   card.innerHTML =
     '<div class="head">' +
@@ -301,8 +361,8 @@ data.forEach((s, i) => {{
     clearMarks();
   }});
   box.appendChild(card);
-  if (hasImage) initMosaic(card, s);
-}});
+  initMosaic(card, s);
+}}
 buildToc();
 
 function refreshNumbers() {{
@@ -320,7 +380,7 @@ function buildToc() {{
     const chip = document.createElement('div');
     chip.className = 'chip' + (s.suspect ? ' suspect' : '');
     const media = s.image
-      ? `<img src="${{IMG}}/${{s.image}}" alt="">`
+      ? `<img src="${{srcOf(s.image)}}" alt="">`
       : '<div class="ph">缺图</div>';
     const dot = (card._mosaics && card._mosaics.length) ? '<span class="cdot"></span>' : '';
     chip.innerHTML = media + `<span class="n">${{i + 1}}</span>` + dot;
@@ -328,6 +388,44 @@ function buildToc() {{
     toc.appendChild(chip);
   }});
 }}
+
+// 手动补一步：选一张本地截图插到末尾，红框初始位置由 initMosaic 自动给
+document.getElementById('add').addEventListener('click', () => {{
+  const f = document.getElementById('addfile');
+  f.value = '';
+  f.click();
+}});
+document.getElementById('addfile').addEventListener('change', (ev) => {{
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {{
+    const s = {{
+      index: data.length + 1,
+      kind: 'manual',
+      url: '',
+      title: '',
+      x: 0, y: 0, w: 0, h: 0,
+      tag: '',
+      label: '手动添加',
+      value: '',
+      count: 1,
+      source: '',
+      image: String(reader.result || ''),
+      text: '补充：这里写这一步做什么',
+      suspect: false,
+      box: null,
+      mosaics: [],
+      placeholder: false,
+    }};
+    data.push(s);
+    addCard(s, data.length - 1);
+    refreshNumbers();
+    const last = box.lastElementChild;
+    if (last) last.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+  }};
+  reader.readAsDataURL(file);
+}});
 
 function clearMarks() {{
   box.querySelectorAll('.drop-before, .drop-after')
@@ -341,10 +439,15 @@ function initMosaic(card, s) {{
     x: Number(m.x) || 0, y: Number(m.y) || 0,
     w: Number(m.w) || 0, h: Number(m.h) || 0,
   }}));
-  const boxState = (Array.isArray(s.box) && s.box.length === 4)
+  let boxState = (Array.isArray(s.box) && s.box.length === 4)
     ? s.box.map(Number) : null;
+  // 这一步要不要红框：显式给了 box_on 就听它的；老数据按类型定——整页快照和手动补的图不需要框
+  let boxOn = (typeof s.box_on === 'boolean')
+    ? s.box_on
+    : (s.kind !== 'nav' && s.kind !== 'manual');
   card._mosaics = mosaics;
   card._box = boxState;
+  card._boxOn = boxOn;
 
   const img = new Image();
   let ready = false, mode = null;
@@ -353,16 +456,28 @@ function initMosaic(card, s) {{
   let boxFlash = false;
 
   function paint() {{
-    if (!ready) return;
     ctx.clearRect(0, 0, cv.width, cv.height);
-    ctx.drawImage(img, 0, 0);
-    for (const m of mosaics) {{
-      ctx.save();
-      ctx.filter = 'blur(8px)';
-      ctx.drawImage(img, m.x, m.y, m.w, m.h, m.x, m.y, m.w, m.h);
-      ctx.restore();
+    if (ready && img.naturalWidth) {{
+      ctx.drawImage(img, 0, 0);
+      for (const m of mosaics) {{
+        ctx.save();
+        ctx.filter = 'blur(8px)';
+        ctx.drawImage(img, m.x, m.y, m.w, m.h, m.x, m.y, m.w, m.h);
+        ctx.restore();
+      }}
+    }} else {{
+      // 没图的步骤：摆一块浅灰底，框可以直接调，读者也看得出这里缺图
+      ctx.fillStyle = '#eef0f3';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.fillStyle = '#9ca3af';
+      ctx.font = '16px "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('还没有截图', cv.width / 2, cv.height / 2 - 8);
+      ctx.font = '13px "Microsoft YaHei", sans-serif';
+      ctx.fillText('点「换图」补一张', cv.width / 2, cv.height / 2 + 18);
+      ctx.textAlign = 'left';
     }}
-    if (boxState) {{
+    if (boxOn && boxState) {{
       const [x0, y0, x1, y1] = boxState;
       ctx.strokeStyle = boxFlash ? '#f59e0b' : '#d93025';
       ctx.lineWidth = 3;
@@ -386,14 +501,36 @@ function initMosaic(card, s) {{
     card.querySelector('.mcount').textContent = '马赛克 ' + mosaics.length + ' 块';
   }}
 
+  function defaultBox() {{
+    // 手动补的图、缺图的步骤都没有录制时的坐标：摆一个居中的初始框，拖一下就能对准
+    const bw = Math.min(Math.round(cv.width * 0.5), 420);
+    const bh = Math.min(Math.round(cv.height * 0.3), 170);
+    const x0 = Math.round((cv.width - bw) / 2);
+    const y0 = Math.round((cv.height - bh) / 2);
+    return [x0, y0, x0 + bw, y0 + bh];
+  }}
+
   img.onload = () => {{
     ready = true;
-    cv.width = img.naturalWidth;
-    cv.height = img.naturalHeight;
+    cv.width = img.naturalWidth || 680;
+    cv.height = img.naturalHeight || 400;
+    if (boxOn && !boxState) boxState = defaultBox();
+    card._box = boxState; // 换成新数组后要重新挂回去，否则导出拿到的还是旧的 null
+    syncBoxBtn();
     paint();
     count();
   }};
-  img.src = IMG + '/' + s.image;
+  if (s.image && !s.placeholder) {{
+    img.src = srcOf(s.image);
+  }} else {{
+    ready = true;
+    cv.width = 680;
+    cv.height = 400;
+    if (boxOn && !boxState) boxState = defaultBox();
+    card._box = boxState;
+    paint();
+    count();
+  }}
 
   function toNatural(ev) {{
     const r = cv.getBoundingClientRect();
@@ -407,7 +544,7 @@ function initMosaic(card, s) {{
   cv.addEventListener('pointermove', (ev) => {{
     if (mode) return;
     const p = toNatural(ev);
-    if (!boxState) {{ cv.style.cursor = 'crosshair'; return; }}
+    if (!boxOn || !boxState) {{ cv.style.cursor = 'crosshair'; return; }}
     const [x0, y0, x1, y1] = boxState;
     if (Math.abs(p.x - x1) <= 13 && Math.abs(p.y - y1) <= 13) {{
       cv.style.cursor = 'nwse-resize';
@@ -422,7 +559,7 @@ function initMosaic(card, s) {{
     ev.preventDefault();
     try {{ cv.setPointerCapture(ev.pointerId); }} catch (_) {{}}
     const p = toNatural(ev);
-    if (boxState) {{
+    if (boxOn && boxState) {{
       const [x0, y0, x1, y1] = boxState;
       if (Math.abs(p.x - x1) <= 12 && Math.abs(p.y - y1) <= 12) {{
         mode = 'resize';
@@ -447,9 +584,14 @@ function initMosaic(card, s) {{
       return;
     }}
     if (mode === 'move' && boxState) {{
+      // 平移必须整框一起走：只改左上角会把框拉成负高度，导出后管线直接报错
       const bw = boxState[2] - boxState[0], bh = boxState[3] - boxState[1];
-      boxState[0] = Math.max(0, Math.min(cv.width - bw, p.x - grabOff.x));
-      boxState[1] = Math.max(0, Math.min(cv.height - bh, p.y - grabOff.y));
+      const nx = Math.max(0, Math.min(cv.width - bw, p.x - grabOff.x));
+      const ny = Math.max(0, Math.min(cv.height - bh, p.y - grabOff.y));
+      boxState[0] = nx;
+      boxState[1] = ny;
+      boxState[2] = nx + bw;
+      boxState[3] = ny + bh;
       paint();
       return;
     }}
@@ -468,6 +610,7 @@ function initMosaic(card, s) {{
     if (mode === 'mosaic' && cur && cur.w >= 8 && cur.h >= 8) mosaics.push({{ ...cur }});
     cur = null;
     mode = null;
+    card._box = boxState;
     paint();
     count();
   }};
@@ -475,11 +618,30 @@ function initMosaic(card, s) {{
   cv.addEventListener('pointercancel', endDrag);
 
   const boxBtn = card.querySelector('[data-act="boxedit"]');
-  if (!boxState) {{
-    // 落地页 / 缺图这类步骤没有红框，按钮置灰避免误点
-    boxBtn.disabled = true;
-    boxBtn.title = '这一步没有红框可调';
+  const toggleBtn = card.querySelector('[data-act="togglebox"]');
+  function syncBoxBtn() {{
+    toggleBtn.textContent = boxOn ? '红框：开' : '红框：关';
+    toggleBtn.classList.toggle('active', boxOn);
+    boxBtn.disabled = !boxOn || !boxState;
+    boxBtn.title = boxOn
+      ? (boxState ? '' : '这一步没有红框可调')
+      : '红框已关掉，点「红框：关」可以重新打开';
+    const tip = card.querySelector('.mtip');
+    if (tip) {{
+      tip.textContent = boxOn
+        ? '拖红框移动 · 右下角白点缩放 · 空白处拖框打码'
+        : '空白处拖框打码 · 点「红框：关」可以打开红框';
+    }}
   }}
+  syncBoxBtn();
+  toggleBtn.addEventListener('click', () => {{
+    boxOn = !boxOn;
+    if (boxOn && !boxState) boxState = defaultBox();
+    card._boxOn = boxOn;
+    card._box = boxState;
+    syncBoxBtn();
+    paint();
+  }});
   boxBtn.addEventListener('click', () => {{
     if (!boxState) return;
     boxFlash = true;
@@ -490,6 +652,29 @@ function initMosaic(card, s) {{
       boxBtn.classList.remove('active');
       paint();
     }}, 1600);
+  }});
+
+  // 缺图 / 想换一张时，直接在页面上选本地图片顶上，不用回去重录
+  const replaceBtn = card.querySelector('[data-act="replace"]');
+  replaceBtn.addEventListener('click', () => {{
+    const f = document.createElement('input');
+    f.type = 'file';
+    f.accept = 'image/*';
+    f.addEventListener('change', () => {{
+      const file = f.files && f.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {{
+        s.image = String(reader.result || '');
+        s.source = ''; // 源图已经换掉，别再让二次成文用录制时那张
+        s.placeholder = false;
+        boxState = null; // 换了图，旧坐标不再作数，重新给一个初始框
+        img.src = s.image;
+        buildToc();
+      }};
+      reader.readAsDataURL(file);
+    }});
+    f.click();
   }});
 
   card.querySelector('[data-act="undo"]').addEventListener('click', () => {{
@@ -510,7 +695,7 @@ function escapeHtml(t) {{
   ));
 }}
 
-document.getElementById('export').addEventListener('click', () => {{
+function collectDoc() {{
   const kept = [];
   document.querySelectorAll('.card').forEach((card) => {{
     if (card.classList.contains('removed')) return;
@@ -522,13 +707,22 @@ document.getElementById('export').addEventListener('click', () => {{
         w: Math.round(m.w), h: Math.round(m.h),
       }}));
     }}
-    if (card._box) {{
+    s.box_on = card._boxOn !== false;
+    if (s.box_on && card._box) {{
       s.box = card._box.map(Math.round);
+    }} else if (!s.box_on) {{
+      s.box = null; // 明确告诉管线：这一步不要红框
     }}
     kept.push(s);
   }});
   kept.forEach((s, i) => {{ s.index = i + 1; }});
-  const blob = new Blob([JSON.stringify(kept, null, 2)], {{type: 'application/json'}});
+  const titleEl = document.getElementById('title');
+  const titleVal = String(titleEl && titleEl.value || '').trim() || ORIGINAL_TITLE;
+  return {{ title: titleVal, steps: kept }};
+}}
+
+function downloadDoc(doc) {{
+  const blob = new Blob([JSON.stringify(doc, null, 2)], {{type: 'application/json'}});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'steps.json';
@@ -536,6 +730,46 @@ document.getElementById('export').addEventListener('click', () => {{
   a.click();
   a.remove();
   URL.revokeObjectURL(a.href);
+}}
+
+document.getElementById('export').addEventListener('click', () => {{
+  downloadDoc(collectDoc());
+}});
+
+// 本地服务在旁边运行时（pipeline/studio.py），点一下就让 Python 直接重跑成文，不用再敲命令
+const buildBtn = document.getElementById('build');
+const buildTip = document.getElementById('buildtip');
+buildBtn.addEventListener('click', async () => {{
+  const doc = collectDoc();
+  buildBtn.disabled = true;
+  buildTip.className = 'btip';
+  buildTip.textContent = '正在生成教程…';
+  try {{
+    const res = await fetch('/api/build', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify(doc),
+    }});
+    const info = await res.json();
+    if (info.ok) {{
+      buildTip.className = 'btip ok';
+      buildTip.innerHTML = '已重新成文（共 ' + info.steps + ' 步，' +
+        (info.missing ? info.missing + ' 步缺图' : '无缺图') +
+        '）· <a href="/tutorial.html" target="_blank">打开 tutorial.html</a> · ' +
+        '<a href="/tutorial.md" target="_blank">tutorial.md</a> · ' +
+        '<a href="/tutorial.docx" target="_blank">tutorial.docx</a>';
+    }} else {{
+      buildTip.className = 'btip bad';
+      buildTip.textContent = '生成失败：' + (info.error || '未知错误');
+    }}
+  }} catch (err) {{
+    buildTip.className = 'btip bad';
+    buildTip.innerHTML = '没连上本地服务（' + String(err && err.message || err) +
+      '）。用命令行起一次 <code>python pipeline\\studio.py --shots "截图目录"</code>，' +
+      '或用左边「导出」下载 steps.json 再手动跑 run.py。';
+  }} finally {{
+    buildBtn.disabled = false;
+  }}
 }});
 </script>
 </body>

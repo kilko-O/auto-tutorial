@@ -37,6 +37,20 @@ def font(size: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _draw_badge(draw, bx: int, by: int, index) -> None:
+    """画步骤序号圆圈（红底白字），bx/by 是圆心。"""
+    draw.ellipse(
+        (bx - BADGE_R, by - BADGE_R, bx + BADGE_R, by + BADGE_R),
+        fill=RED,
+        outline=(255, 255, 255),
+        width=2,
+    )
+    label = str(index)
+    text_font = font(20)
+    tw = draw.textlength(label, font=text_font)
+    draw.text((bx - tw / 2, by - 12), label, font=text_font, fill=(255, 255, 255))
+
+
 def _apply_mosaics(cropped: Image.Image, mosaics) -> None:
     """把复核页人工框选的马赛克区域做高斯模糊（裁剪图相对物理像素）。"""
     if not mosaics:
@@ -76,6 +90,89 @@ def make_placeholder(step, out_path: str | Path) -> Path:
     return out_path
 
 
+def mark_manual(src_image, step, out_path: str | Path, max_w: int = CROP_W) -> Path:
+    """复核页手动补的图/换掉的图：整图不裁剪，按给定红框标序号。
+
+    这类图是用户在页面上自己挑的（可能整屏、也可能已经截好），
+    不知道"元素坐标"，所以框完全以复核页给的 box 为准；没有 box 就摆一个居中的默认框。
+    """
+    src_path = Path(src_image)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    img = Image.open(src_path).convert("RGB")
+    orig_w, orig_h = img.size
+    scale = 1.0
+    if orig_w > max_w:
+        scale = max_w / orig_w
+        img = img.resize((max_w, max(1, round(orig_h * scale))), Image.LANCZOS)
+    cw, ch = img.size
+
+    saved = getattr(step, "box", None)
+    if saved and len(saved) == 4:
+        # 复核页的框是原图坐标，输出图可能被缩小，按比例换算；同样先排好上下左右
+        vals = [int(round(float(v) * scale)) for v in saved]
+        x0, x1 = sorted((vals[0], vals[2]))
+        y0, y1 = sorted((vals[1], vals[3]))
+        box = (
+            max(0, min(cw - 2, x0)),
+            max(0, min(ch - 2, y0)),
+            max(0, min(cw - 2, max(x1, x0 + 24))),
+            max(0, min(ch - 2, max(y1, y0 + 16))),
+        )
+    else:
+        bw = max(200, round(cw * 0.5))
+        bh = max(100, round(ch * 0.3))
+        x0 = (cw - bw) // 2
+        y0 = (ch - bh) // 2
+        box = (x0, y0, x0 + bw, y0 + bh)
+    if box[2] - box[0] < 24:
+        box = (box[0], box[1], min(cw - 2, box[0] + 24), box[3])
+    if box[3] - box[1] < 16:
+        box = (box[0], box[1], box[2], min(ch - 2, box[1] + 16))
+
+    mosaics = []
+    for m in getattr(step, "mosaics", None) or []:
+        try:
+            mosaics.append({
+                "x": float(m.get("x", 0)) * scale,
+                "y": float(m.get("y", 0)) * scale,
+                "w": float(m.get("w", 0)) * scale,
+                "h": float(m.get("h", 0)) * scale,
+            })
+        except (TypeError, ValueError, AttributeError):
+            continue
+
+    rgba = img.convert("RGBA")
+    if getattr(step, "box_on", True) is False:
+        # 这一步不要红框（成页快照、自己补的图）：只保留原图 + 序号，不压暗也不画框
+        _draw_badge(ImageDraw.Draw(rgba), BADGE_R + 10, BADGE_R + 10, step.index)
+        _apply_mosaics(rgba, mosaics)
+        step.box = []
+        rgba.convert("RGB").save(out_path, format="PNG", optimize=True)
+        return out_path
+
+    dim = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    dim_draw = ImageDraw.Draw(dim)
+    for rect in (
+        (0, 0, cw, box[1]),
+        (0, box[3], cw, ch),
+        (0, box[1], box[0], box[3]),
+        (box[2], box[1], cw, box[3]),
+    ):
+        dim_draw.rectangle(rect, fill=(0, 0, 0, 45))
+    rgba = Image.alpha_composite(rgba, dim)
+    _apply_mosaics(rgba, mosaics)
+
+    draw = ImageDraw.Draw(rgba)
+    draw.rectangle(box, outline=RED, width=3)
+    _draw_badge(draw, max(BADGE_R + 4, box[0] - 6), max(BADGE_R + 4, box[1] - 6), step.index)
+
+    step.box = [int(v) for v in box]
+    rgba.convert("RGB").save(out_path, format="PNG", optimize=True)
+    return out_path
+
+
 def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path:
     """裁出焦点区域并标注，返回输出文件路径。"""
     shot_path = Path(shot_path)
@@ -85,29 +182,55 @@ def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path
     img = Image.open(shot_path).convert("RGB")
     width, height = img.size
 
-    # 到达页面的步骤（kind=nav）没有点击目标：给整页快照，不裁剪、不压暗，只叠序号。
-    # 教程读者在这一步要看清"跳到哪一页了"，裁 680×400 反而看不全。
+    # 到达页面的步骤（kind=nav）没有点击目标：给整页快照，不裁剪。
+    # 默认只叠序号（读者要看清"跳到哪一页"）；但如果复核页里给这步手动开了红框，就按框标出来。
     if getattr(step, "kind", "") == "nav":
         snap_w = (crop_size[0] if crop_size else CROP_W) or CROP_W
         snap = img
+        scale = 1.0
         if snap.width > snap_w:
+            scale = snap_w / snap.width
             snap = snap.resize(
                 (snap_w, max(1, round(snap.height * snap_w / snap.width))), Image.LANCZOS
             )
         snap = snap.convert("RGBA")
         _apply_mosaics(snap, getattr(step, "mosaics", None))
-        draw = ImageDraw.Draw(snap)
-        bx, by = BADGE_R + 10, BADGE_R + 10
-        draw.ellipse(
-            (bx - BADGE_R, by - BADGE_R, bx + BADGE_R, by + BADGE_R),
-            fill=RED,
-            outline=(255, 255, 255),
-            width=2,
-        )
-        label = str(step.index)
-        text_font = font(20)
-        tw = draw.textlength(label, font=text_font)
-        draw.text((bx - tw / 2, by - 12), label, font=text_font, fill=(255, 255, 255))
+
+        saved = getattr(step, "box", None)
+        if getattr(step, "box_on", False) and saved and len(saved) == 4:
+            vals = [int(round(float(v) * scale)) for v in saved]
+            x0, x1 = sorted((vals[0], vals[2]))
+            y0, y1 = sorted((vals[1], vals[3]))
+            cw, ch = snap.size
+            box = (
+                max(0, min(cw - 2, x0)),
+                max(0, min(ch - 2, y0)),
+                max(0, min(cw - 2, max(x1, x0 + 24))),
+                max(0, min(ch - 2, max(y1, y0 + 16))),
+            )
+            dim = Image.new("RGBA", snap.size, (0, 0, 0, 0))
+            dim_draw = ImageDraw.Draw(dim)
+            for rect in (
+                (0, 0, cw, box[1]),
+                (0, box[3], cw, ch),
+                (0, box[1], box[0], box[3]),
+                (box[2], box[1], cw, box[3]),
+            ):
+                dim_draw.rectangle(rect, fill=(0, 0, 0, 45))
+            snap = Image.alpha_composite(snap, dim)
+            draw = ImageDraw.Draw(snap)
+            draw.rectangle(box, outline=RED, width=3)
+            _draw_badge(
+                draw,
+                max(BADGE_R + 4, box[0] - 6),
+                max(BADGE_R + 4, box[1] - 6),
+                step.index,
+            )
+            step.box = [int(v) for v in box]
+        else:
+            _draw_badge(ImageDraw.Draw(snap), BADGE_R + 10, BADGE_R + 10, step.index)
+            step.box = []  # 没框的整页快照：坐标清空，复核页不会拿到越界的旧值
+            step.box_on = False
         snap.convert("RGB").save(out_path, format="PNG", optimize=True)
         return out_path
 
@@ -127,15 +250,26 @@ def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path
 
     px, py = cx - left, cy - top
 
+    if getattr(step, "box_on", True) is False:
+        # 复核页把红框关掉了：只出裁剪图 + 序号，不画框、不压暗
+        _apply_mosaics(cropped, getattr(step, "mosaics", None))
+        _draw_badge(ImageDraw.Draw(cropped), BADGE_R + 10, BADGE_R + 10, step.index)
+        step.box = []
+        cropped.convert("RGB").save(out_path, format="PNG", optimize=True)
+        return out_path
+
     saved_box = getattr(step, "box", None)
     if saved_box and len(saved_box) == 4:
-        # 复核页人工调整过红框：直接沿用裁剪图相对坐标，夹到裁剪区内
-        box = tuple(max(0, int(round(v))) for v in saved_box)
+        # 复核页人工调整过红框：直接沿用裁剪图相对坐标。
+        # 先按上下左右排序再夹到裁剪区内——拖动框时若留下倒置坐标，不排会画出负高度直接崩。
+        vals = [max(0, int(round(v))) for v in saved_box]
+        x0, x1 = sorted((vals[0], vals[2]))
+        y0, y1 = sorted((vals[1], vals[3]))
         box = (
-            min(box[0], cw - 2),
-            min(box[1], ch - 2),
-            min(box[2], cw - 2),
-            min(box[3], ch - 2),
+            min(x0, cw - 2),
+            min(y0, ch - 2),
+            min(max(x1, x0 + 24), cw - 2),
+            min(max(y1, y0 + 16), ch - 2),
         )
     else:
         # 元素真实尺寸（CSS 像素 × dpr 换算成物理像素）；读不到时退回固定经验值
@@ -182,18 +316,12 @@ def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path
     draw.rectangle(box, outline=RED, width=3)
 
     # 序号圆圈，放在框的左上角
-    bx = max(BADGE_R + 4, box[0] - 6)
-    by = max(BADGE_R + 4, box[1] - 6)
-    draw.ellipse(
-        (bx - BADGE_R, by - BADGE_R, bx + BADGE_R, by + BADGE_R),
-        fill=RED,
-        outline=(255, 255, 255),
-        width=2,
+    _draw_badge(
+        draw,
+        max(BADGE_R + 4, box[0] - 6),
+        max(BADGE_R + 4, box[1] - 6),
+        step.index,
     )
-    label = str(step.index)
-    text_font = font(20)
-    tw = draw.textlength(label, font=text_font)
-    draw.text((bx - tw / 2, by - 12), label, font=text_font, fill=(255, 255, 255))
 
     cropped.convert("RGB").save(out_path, format="PNG", optimize=True)
     return out_path
