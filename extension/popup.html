@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { width: 260px; margin: 0; padding: 14px 16px 16px;
+         font: 13px/1.5 "Microsoft YaHei", sans-serif; color: #111827; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  .status { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #9ca3af; }
+  .dot.on { background: #d93025; }
+  .count { color: #6b7280; font-size: 12px; margin-bottom: 10px; min-height: 18px; }
+  button { width: 100%; border: 0; border-radius: 6px; padding: 9px 12px;
+           font-size: 13px; cursor: pointer; }
+  #toggle { background: #d93025; color: #fff; }
+  #toggle.on { background: #374151; }
+  #export { background: #e5e7eb; color: #111827; margin-top: 8px; }
+  .tip { margin-top: 10px; color: #9ca3af; font-size: 12px; }
+  .warn { margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+          background: #fef3c7; color: #92400e; font-size: 12px; display: none; }
+  .warn.show { display: block; }
+</style>
+</head>
+<body>
+  <h1>Auto Tutorial Recorder</h1>
+  <div class="status"><span id="dot" class="dot"></span><span id="state">未录制</span></div>
+  <div id="count" class="count"></div>
+  <button id="toggle" type="button">开始录制</button>
+  <button id="export" type="button">导出 events.json</button>
+  <div id="warn" class="warn"></div>
+  <div class="tip">结束录制会自动把 events.json 和截图下载到“下载/auto-tutorial/”。</div>
+  <script src="popup.js"></script>
+</body>
+</html>

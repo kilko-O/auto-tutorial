@@ -85,6 +85,32 @@ def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path
     img = Image.open(shot_path).convert("RGB")
     width, height = img.size
 
+    # 到达页面的步骤（kind=nav）没有点击目标：给整页快照，不裁剪、不压暗，只叠序号。
+    # 教程读者在这一步要看清"跳到哪一页了"，裁 680×400 反而看不全。
+    if getattr(step, "kind", "") == "nav":
+        snap_w = (crop_size[0] if crop_size else CROP_W) or CROP_W
+        snap = img
+        if snap.width > snap_w:
+            snap = snap.resize(
+                (snap_w, max(1, round(snap.height * snap_w / snap.width))), Image.LANCZOS
+            )
+        snap = snap.convert("RGBA")
+        _apply_mosaics(snap, getattr(step, "mosaics", None))
+        draw = ImageDraw.Draw(snap)
+        bx, by = BADGE_R + 10, BADGE_R + 10
+        draw.ellipse(
+            (bx - BADGE_R, by - BADGE_R, bx + BADGE_R, by + BADGE_R),
+            fill=RED,
+            outline=(255, 255, 255),
+            width=2,
+        )
+        label = str(step.index)
+        text_font = font(20)
+        tw = draw.textlength(label, font=text_font)
+        draw.text((bx - tw / 2, by - 12), label, font=text_font, fill=(255, 255, 255))
+        snap.convert("RGB").save(out_path, format="PNG", optimize=True)
+        return out_path
+
     dpr = step.dpr if step.dpr and step.dpr > 0 else 1.0
     cx = int(round(step.x * dpr))
     cy = int(round(step.y * dpr))

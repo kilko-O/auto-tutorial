@@ -21,7 +21,7 @@ output/
   steps.json        # 中间结果，便于排查与人工修改
   tutorial.md
   tutorial.docx     # --format docx / both / all 时生成（需 python-docx）
-  tutorial.html      # --format html / all 时生成
+  tutorial.html      # --format html / all 时生成；图片内联为 base64，单文件即可发送/打开
   review.html        # 人工复核页：改文案、删步、调序、红框拖动缩放、拖框打马赛克、缩略导航，导出 steps.json 后用 --steps 二次成文
 ```
 

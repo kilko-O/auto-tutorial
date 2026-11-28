@@ -56,12 +56,17 @@ _INPUT_PREFIXES = ("请输入", "请填写", "请选择", "输入", "填写")
 
 def _input_noun(label: str) -> str:
     """从输入框标签里抽关键词：「请输入账号」->「账号」，抽不到用「内容」。"""
-    t = str(label or "").strip()
+    raw = str(label or "").strip()
+    t = raw
     for p in _INPUT_PREFIXES:
         if t.startswith(p):
             t = t[len(p):].strip()
             break
-    return t.strip("：: ") or "内容"
+    noun = t.strip("：: ")
+    # 标签本身就是个名词（「搜索框」「昵称」），再拼进「输入 X」会重复，退回通用说法
+    if not noun or noun == raw or noun.endswith("框"):
+        return "内容"
+    return noun
 
 TAG_FALLBACK = {
     "input": "输入框",
@@ -139,6 +144,9 @@ class Step:
             verb = CHECK_OFF if self.value == CHECK_OFF else CHECK_ON
             return f"{verb}【{self.label}】" if self.label else f"{verb}页面选项"
 
+        if self.kind == "nav":
+            return f"打开【{self.label}】页面" if self.label else "打开新页面"
+
         if self.tag == "select":
             option = self.value or self.label
             return f"选择【{option}】" if option else "选择下拉选项"
@@ -199,6 +207,7 @@ def load_events(path: str | Path) -> list[dict[str, Any]]:
 
 def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_MS) -> list[Step]:
     """把事件合并为步骤列表。"""
+    events = list(events)
     ordered = sorted((e for e in events if e.get("type") in VALID_TYPES), key=lambda e: e.get("ts", 0))
 
     steps: list[Step] = []
@@ -282,9 +291,90 @@ def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_
             and step.h >= 80
         )
 
+    # 跨页跳转：每到达一个新页面都插一步"打开【页面标题】"，
+    # 否则"从搜索引擎点进官网"这种关键一步在教程里会消失
+    steps = _insert_nav_steps(events, steps)
+
     for i, step in enumerate(steps, start=1):
         step.index = i
     return steps
+
+
+# 落地页标题里常见的站点后缀，成文时去掉
+_TITLE_SUFFIX = re.compile(r"\s*[~\-_|]\s*[^~\-_|]{0,24}$")
+
+
+def _clean_nav_title(raw: str) -> str:
+    t = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not t:
+        return ""
+    cleaned = _TITLE_SUFFIX.split(t)[0].strip()
+    t = cleaned or t
+    return t[:LABEL_MAX].rstrip() + "…" if len(t) > LABEL_MAX else t
+
+
+def _nav_step(event: dict[str, Any], prev: "Step | None") -> "Step | None":
+    """把一条到达页面的记录变成步骤；同页刷新、重复上报不算。
+
+    没截到图也照样成步：这一步的意义是"教程到这里换了一个页面"，
+    图缺了出占位图就好；直接丢掉会让读者遇到莫名其妙的页面跳转。
+    """
+    shot = _basename(event.get("shot", ""))
+    url = str(event.get("url", "") or "")
+    # 上一件"事"结束时就停在这个地址上（刷新、锚点跳转、重复的导航上报），不算新页面
+    if prev is not None and url and prev.url and url == prev.url:
+        return None
+
+    vw = int(event.get("vw", 0) or 0)
+    vh = int(event.get("vh", 0) or 0)
+    title = _clean_nav_title(event.get("title", "")) or _clean_nav_title(event.get("label", ""))
+    return Step(
+        kind="nav",
+        url=url,
+        title=str(event.get("title", "") or ""),
+        x=vw // 2 or 0,
+        y=vh // 2 or 0,
+        dpr=float(event.get("dpr", 1) or 1),
+        w=0,
+        h=0,
+        label=title,
+        image=shot,
+        source=shot,
+        ts=int(event.get("ts", 0) or 0),
+    )
+
+
+def _insert_nav_steps(events, steps: list[Step]) -> list[Step]:
+    """按时间把"到达页面"插进步骤时间线，保持教程和真实操作顺序一致。"""
+    navs = sorted(
+        (e for e in events if e.get("type") == "nav"),
+        key=lambda e: int(e.get("ts", 0) or 0),
+    )
+    if not navs:
+        return steps
+
+    merged: list[Step] = []
+    si = 0
+    prev: Step | None = None
+
+    def push(step: Step) -> None:
+        nonlocal prev
+        merged.append(step)
+        prev = step
+
+    for nav in navs:
+        ts = int(nav.get("ts", 0) or 0)
+        while si < len(steps) and steps[si].ts <= ts:
+            push(steps[si])
+            si += 1
+        step = _nav_step(nav, prev)
+        if step:
+            push(step)
+
+    while si < len(steps):
+        push(steps[si])
+        si += 1
+    return merged
 
 
 def _same_field(prev: Step, event: dict[str, Any]) -> bool:
@@ -437,6 +527,10 @@ def dedupe_similar_frames(
     shots_dir = Path(shots_dir)
     kept: list[Step] = []
     for step in steps:
+        # 落地页步骤不是"点了同一个控件"，不参与重复帧合并
+        if step.kind == "nav":
+            kept.append(step)
+            continue
         if kept and step.source:
             prev = kept[-1]
             if prev.source and _same_target(prev, step):

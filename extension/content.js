@@ -1,5 +1,11 @@
 // 页面端：监听点击与输入，把事件发给 background
 
+// 开始录制时 background 会把这个脚本往"已经打开的页面"里补注一次（用户不必手动刷新），
+// 同一页面里只允许有一份监听器；重复注入直接退出，避免一次点击记成两条事件。
+(() => {
+if (window.__autoTutorialLoaded) return;
+window.__autoTutorialLoaded = true;
+
 let recording = false;
 
 const BADGE_ID = "__auto_tutorial_rec_badge__";
@@ -20,17 +26,91 @@ function renderBadge() {
   }
 }
 
-chrome.storage.local.get("recording", (data) => {
-  recording = !!data.recording;
-  renderBadge();
-  console.log("[auto-tutorial] content.js 已加载：", location.href);
-});
+let navReported = false;
+let contextWarned = false;
 
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.kind === "recording-state") {
-    recording = !!msg.recording;
-    renderBadge();
+// 扩展被重新加载/更新后，这个页面里还跑着旧版的脚本，chrome.* 已全部作废，
+// 任何调用都会抛 "Extension context invalidated"。这时只能停用自己、提示刷新。
+function extensionAlive() {
+  try {
+    return Boolean(chrome && chrome.runtime && chrome.runtime.id);
+  } catch (e) {
+    return false;
   }
+}
+
+function showInvalidBanner() {
+  if (document.getElementById("__auto_tutorial_invalid__")) return;
+  const bar = document.createElement("div");
+  bar.id = "__auto_tutorial_invalid__";
+  bar.style.cssText =
+    "position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#fef3c7;color:#92400e;" +
+    "font:13px/1.6 sans-serif;padding:8px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.2)";
+  bar.textContent = "教程录制已失效：扩展刚被重新加载，本页需要刷新后才能继续录制。";
+  document.documentElement.appendChild(bar);
+}
+
+function noteContextInvalidated() {
+  if (contextWarned) return;
+  contextWarned = true;
+  const wasRecording = recording;
+  recording = false;
+  renderBadge();
+  if (wasRecording) showInvalidBanner();
+  console.info("[auto-tutorial] 扩展已被重新加载，本页旧脚本失效，请刷新页面后再录制。");
+}
+
+// 跨页跳转的落地页：页面加载就绪且正在录制时报一条 nav，成文时作为"最后到达的页面"展示。
+// 只在顶层框架、只报一次，避免 focus/visibilitychange 反复触发。
+function reportNav() {
+  if (navReported) return;
+  if (window.top !== window) return;
+  if (!/^(https?|file):/.test(location.href)) return;
+  navReported = true;
+  send("nav", {
+    x: Math.round(window.innerWidth / 2),
+    y: Math.round(window.innerHeight / 2),
+    w: 0,
+    h: 0,
+    tag: "",
+    label: document.title,
+  });
+}
+
+function syncState(reportIfRecording = false) {
+  if (!extensionAlive()) {
+    noteContextInvalidated();
+    return;
+  }
+  try {
+    chrome.storage.local.get("recording", (data) => {
+      recording = !!data.recording;
+      renderBadge();
+      if (reportIfRecording && recording) reportNav();
+    });
+  } catch (e) {
+    noteContextInvalidated();
+  }
+}
+
+syncState(true);
+console.log("[auto-tutorial] content.js 已加载：", location.href);
+
+try {
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.kind === "recording-state") {
+      recording = !!msg.recording;
+      renderBadge();
+    }
+  });
+} catch (e) {
+  noteContextInvalidated();
+}
+
+// 标签页重新获得焦点 / 从后台切回前台时再核对一次录制状态，兜底错过广播的情况
+window.addEventListener("focus", () => syncState());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncState();
 });
 
 function clean(text) {
@@ -122,10 +202,25 @@ function labelOf(el) {
     if (t && !isAggregated(t)) return t;
     cur = cur.parentElement;
   }
+
+  // 新闻列表里的链接，标题带空格又比 18 字长，会被 isAggregated 当成"容器拼接文案"整个拒掉，
+  // 成文里就只剩"点击【链接】"。链接自己的第一行文字是可信的，允许它并截断。
+  const link = typeof el.closest === "function" ? el.closest("a") : null;
+  if (link) {
+    const firstLine = String(link.innerText || link.textContent || "")
+      .split(/\n+/)
+      .map((s) => s.trim())
+      .find((s) => s.length >= 2);
+    if (firstLine) return clean(firstLine).slice(0, 18);
+  }
   return "";
 }
 
 function send(type, payload) {
+  if (!extensionAlive()) {
+    noteContextInvalidated();
+    return;
+  }
   try {
     console.log("[auto-tutorial] 上报事件：", type, payload.label || "");
     chrome.runtime.sendMessage({
@@ -139,9 +234,42 @@ function send(type, payload) {
       ...payload,
     });
   } catch (e) {
-    // 扩展重载后会有短暂失效，忽略
+    // 扩展重载后上下文失效：本页旧脚本停用，等页面刷新后由新脚本接管
+    noteContextInvalidated();
   }
 }
+
+// 点击后页面可能立刻开始跳转，等 click 上报再截图，抓到的可能已经是新页面。
+// 所以在 pointerdown（比 click 更早、页面还没开始导航）先请 background 抢拍一张，
+// click 事件到达时优先用这张。抢拍不落盘，没有紧跟 click 的会自己过期。
+const PREFETCH_MIN_MS = 400;
+let lastPrefetch = 0;
+
+function requestPrefetch() {
+  if (!recording) return;
+  const now = Date.now();
+  if (now - lastPrefetch < PREFETCH_MIN_MS) return;
+  lastPrefetch = now;
+  if (!extensionAlive()) {
+    noteContextInvalidated();
+    return;
+  }
+  try {
+    chrome.runtime.sendMessage({ kind: "prefetch-shot", url: location.href });
+  } catch (e) {
+    noteContextInvalidated();
+  }
+}
+
+// 鼠标点击和"回车提交/回车打开链接"都会触发页面跳转，两种情况都要在跳走之前抢拍
+document.addEventListener("pointerdown", requestPrefetch, true);
+document.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.key === "Enter") requestPrefetch();
+  },
+  true
+);
 
 document.addEventListener(
   "click",
@@ -254,3 +382,5 @@ document.addEventListener(
   },
   true
 );
+
+})();

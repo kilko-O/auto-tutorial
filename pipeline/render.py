@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime
 from html import escape
@@ -32,14 +33,31 @@ def render_markdown(steps, out_path: str | Path, title: str, image_dir: str = "s
     return out_path
 
 
+def _img_data_uri(path: Path) -> str:
+    """把标注图内联成 base64，导出的 HTML 才能单独发给别人、单独打开也有图。"""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
 def render_html(steps, out_path: str | Path, title: str, image_dir: str = "steps") -> Path:
-    """导出单文件静态 HTML，图片按相对路径引用 steps/ 目录。"""
+    """导出单文件静态 HTML：图片内联成 data URI，不依赖 steps/ 目录。"""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     cards = []
     for step in steps:
+        src = ""
         if step.image:
+            base = Path(image_dir)
+            cand = (base if base.is_absolute() else out_path.parent / base) / f"{step.image}"
+            src = _img_data_uri(cand)
+        if src:
+            media = f'<img src="{src}" alt="步骤 {step.index}">'
+        elif step.image:
+            # 内联失败（图不在预期位置）时退回相对路径，至少同目录打开还能看到
             media = f'<img src="{escape(f"{image_dir}/{step.image}")}" alt="步骤 {step.index}">'
         else:
             media = '<p class="missing">缺少对应截图</p>'
@@ -166,6 +184,7 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
   .mbar button {{ background: #374151; padding: 5px 12px; font-size: 13px; border-radius: 6px; }}
   .mbar button:hover {{ background: #1f2937; }}
   .mbar button.boxedit.active {{ background: #d93025; }}
+  .mbar button:disabled {{ background: #9ca3af; cursor: not-allowed; opacity: .8; }}
   .mcount {{ color: #374151; font-size: 13px; }}
   .mtip {{ color: #9ca3af; font-size: 12px; }}
   .cv {{ width: 100%; display: block; border: 1px solid #e5e7eb; border-radius: 8px;
@@ -456,6 +475,11 @@ function initMosaic(card, s) {{
   cv.addEventListener('pointercancel', endDrag);
 
   const boxBtn = card.querySelector('[data-act="boxedit"]');
+  if (!boxState) {{
+    // 落地页 / 缺图这类步骤没有红框，按钮置灰避免误点
+    boxBtn.disabled = true;
+    boxBtn.title = '这一步没有红框可调';
+  }}
   boxBtn.addEventListener('click', () => {{
     if (!boxState) return;
     boxFlash = true;

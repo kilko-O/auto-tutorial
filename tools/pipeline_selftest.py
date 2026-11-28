@@ -129,6 +129,16 @@ def main() -> int:
         problems.append("账号明文出现在步骤文字里")
     if acct_step.value:
         problems.append("账号具体值残留在中间结果里")
+
+    # 标签本身就是名词时不该写成「在【搜索框】输入搜索框」
+    box_step = build_steps(
+        [{
+            "type": "input", "url": "u", "label": "搜索框", "value": "江苏科技大学",
+            "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1,
+        }]
+    )[0]
+    if "输入搜索框" in box_step.action_text or "搜索框】输入搜索框" in box_step.action_text:
+        problems.append(f"输入类文案重复了标签：{box_step.action_text}")
     if "20230001" in md:
         problems.append("演示账号值残存在教程 Markdown 里")
 
@@ -189,6 +199,71 @@ def main() -> int:
     )
     if len(dup) != 1:
         problems.append("同控件重复帧未合并")
+
+    # 跨页跳转：每到达一个新页面都插一步，且顺序跟在触发它的操作后面
+    nav_steps = build_steps([
+        {"type": "click", "url": "https://s.example/list", "label": "计算机学院",
+         "x": 300, "y": 200, "w": 200, "h": 40, "dpr": 1, "ts": 1},
+        {"type": "nav", "url": "https://s.example/detail/1", "title": "课程详情 - 教务系统",
+         "x": 700, "y": 400, "vw": 1400, "vh": 800, "dpr": 1, "ts": 2000,
+         "shot": "auto-tutorial/004_nav.png"},
+    ])
+    if len(nav_steps) != 2 or nav_steps[-1].kind != "nav":
+        problems.append("跨页跳转后的落地页未补成一步")
+    elif "课程详情" not in nav_steps[-1].action_text:
+        problems.append(f"落地页步骤文案不对：{nav_steps[-1].action_text}")
+    elif " - 教务系统" in nav_steps[-1].label:
+        problems.append("落地页标题的站点后缀未清理")
+
+    # 落地页之后还有操作：这一步也要保留（从搜索引擎点进官网，不能消失）
+    mid_nav = build_steps([
+        {"type": "click", "url": "https://s.example/search", "label": "江苏科技大学",
+         "x": 100, "y": 100, "w": 80, "h": 30, "dpr": 1, "ts": 1},
+        {"type": "nav", "url": "https://www.just.edu.cn/", "title": "江苏科技大学",
+         "x": 700, "y": 400, "vw": 1400, "vh": 800, "dpr": 1, "ts": 2000,
+         "shot": "auto-tutorial/002_nav.png"},
+        {"type": "click", "url": "https://www.just.edu.cn/", "label": "学校概况",
+         "x": 300, "y": 200, "w": 200, "h": 40, "dpr": 1, "ts": 3000},
+    ])
+    if [s.kind for s in mid_nav] != ["click", "nav", "click"]:
+        problems.append(f"跨页流程步骤顺序不对：{[s.kind for s in mid_nav]}")
+    elif "江苏科技大学" not in mid_nav[1].action_text:
+        problems.append("从搜索页跳官网这一步文案不对")
+
+    # 同一页面刷新/重复上报的 nav 不该多出一步
+    refresh_nav = build_steps([
+        {"type": "click", "url": "https://www.just.edu.cn/", "label": "学校概况",
+         "x": 300, "y": 200, "w": 200, "h": 40, "dpr": 1, "ts": 1},
+        {"type": "nav", "url": "https://www.just.edu.cn/", "title": "江苏科技大学",
+         "x": 700, "y": 400, "vw": 1400, "vh": 800, "dpr": 1, "ts": 2000,
+         "shot": "auto-tutorial/002_nav.png"},
+    ])
+    if any(s.kind == "nav" for s in refresh_nav):
+        problems.append("同页刷新不应生成落地页步骤")
+
+    # 到达页没截到图也要成步（成文出占位图），不能整步丢掉——否则读者会遇到莫名跳页
+    nav_no_shot = build_steps([
+        {"type": "click", "url": "https://a.example/", "label": "进入", "tag": "a",
+         "x": 1, "y": 1, "w": 100, "h": 30, "dpr": 1, "ts": 1, "shot": "001.png"},
+        {"type": "nav", "url": "https://a.example/dept/", "title": "部门", "ts": 1700,
+         "vw": 0, "vh": 0, "dpr": 1, "x": 0, "y": 0, "w": 0, "h": 0, "shot": ""},
+    ])
+    if len(nav_no_shot) != 2:
+        problems.append(f"没截到图的到达页被整步丢掉（应 2 步，实际 {len(nav_no_shot)}）")
+    elif nav_no_shot[1].kind != "nav":
+        problems.append("没截到图的到达页步骤类型不对")
+
+    # 落地页步骤的标注图：不画红框（box 为空），但要有图
+    from pipeline.annotate import crop_and_mark  # noqa: E402
+    real_shot = sorted(src_shots.glob("*.png"))[0]
+    nav_step = Step(index=7, kind="nav", label="课程详情", x=300, y=200, dpr=1,
+                    source=str(real_shot))
+    nav_out = tmp / "nav_marked.png"
+    crop_and_mark(real_shot, nav_step, nav_out)
+    if not nav_out.exists() or nav_out.stat().st_size < 1000:
+        problems.append("落地页步骤的标注图生成失败")
+    if nav_step.box:
+        problems.append("落地页步骤不应带红框坐标")
 
     shutil.rmtree(tmp, ignore_errors=True)
 
