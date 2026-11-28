@@ -11,6 +11,8 @@ const DOWNLOAD_DIR = "auto-tutorial";
 // Chrome 限制每秒最多 2 次 captureVisibleTab，别再往下压。
 const CAPTURE_DELAY_MS = 1200;
 const INPUT_CAPTURE_DELAY_MS = 400;
+// "到达新页面"不用等弹窗，页面稳定就行；等太久后面用户又点走了，抓到的就不是这一页
+const NAV_CAPTURE_DELAY_MS = 350;
 const STORAGE_KEY = "events";
 const HEARTBEAT_KEY = "lastActiveAt";
 // MV3 的 service worker 空闲 30 秒左右会被回收，等短信验证码时必然超过；
@@ -24,9 +26,42 @@ let seq = 0;
 let lastWindowId = null;
 let lastTabId = null;
 let captureTimer = null;
+let captureAt = 0;
 let persistTimer = null;
 
 init();
+
+// 关闭浏览器不是"service worker 被回收"，是这次录制该收尾了。
+// 浏览器启动时如果还挂着"录制中"，把它停掉，但事件一条都不删：
+// 弹窗会显示「继续上次录制」，也可以直接用面板里的导出按钮导出拿 events.json。
+// （worker 自己被回收再重启不会触发 onStartup，所以那种中断仍然会自动接上。）
+chrome.runtime.onStartup.addListener(async () => {
+  const data = await chrome.storage.local.get(["recording"]);
+  if (!data.recording) return;
+  recording = false;
+  clearTimers();
+  await chrome.storage.local.set({ recording: false });
+  setBadge();
+  console.log("[auto-tutorial] 浏览器重启，已结束上次残留的录制（事件保留，可继续录制）");
+});
+
+// 关掉最后一个窗口时也立刻收尾：Edge 开着"后台常驻"时不一定会触发 onStartup，
+// 红角标会一直挂着，让人以为还在录。
+chrome.windows.onRemoved.addListener(async () => {
+  if (!recording) return;
+  let wins = [];
+  try {
+    wins = (await chrome.windows.getAll({})) || [];
+  } catch (e) {
+    return;
+  }
+  if (wins.length) return; // 还有别的窗口，不算关浏览器
+  recording = false;
+  clearTimers();
+  await chrome.storage.local.set({ recording: false });
+  setBadge();
+  console.log("[auto-tutorial] 所有窗口已关闭，结束录制（事件保留）");
+});
 
 async function init() {
   const data = await chrome.storage.local.get(["recording", HEARTBEAT_KEY, STORAGE_KEY]);
@@ -117,7 +152,7 @@ function recordNav({ tabId, windowId, url, title, dpr = 1 }) {
   touchHeartbeat();
   console.log(`[auto-tutorial] 收到事件 #${seq} nav ${title || url}`);
   batch.push(record);
-  scheduleCapture(windowId, CAPTURE_DELAY_MS);
+  scheduleCapture(windowId, NAV_CAPTURE_DELAY_MS);
   schedulePersist();
 }
 
@@ -146,15 +181,25 @@ chrome.action.onClicked.addListener(async () => {
   }
 });
 
-async function startRecording() {
+// resume=true：接着上次中断的录制继续，不清空已有事件（序号接着往下排）
+async function startRecording(resume = false) {
   recording = true;
-  events = [];
-  batch = [];
-  seq = 0;
   clearTimers();
+  batch = [];
+  if (resume) {
+    if (!events.length) {
+      const saved = await chrome.storage.local.get(STORAGE_KEY);
+      events = Array.isArray(saved[STORAGE_KEY]) ? saved[STORAGE_KEY] : [];
+    }
+    seq = events.reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
+    console.log(`[auto-tutorial] 继续录制（已有 ${events.length} 条事件，序号从 ${seq} 接上）`);
+  } else {
+    events = [];
+    seq = 0;
+  }
   await chrome.storage.local.set({
     recording: true,
-    [STORAGE_KEY]: [],
+    [STORAGE_KEY]: resume ? events : [],
     [HEARTBEAT_KEY]: Date.now(),
   });
   setBadge();
@@ -242,9 +287,15 @@ function schedulePersist() {
 
 function scheduleCapture(windowId, delayMs = CAPTURE_DELAY_MS) {
   lastWindowId = windowId ?? lastWindowId;
+  const at = Date.now() + delayMs;
+  // 已经排好一次更早（或差不多同时）的抓图就别再推后：
+  // 推后会让先到的"到达新页面"等到用户都点走了才抓，抓到的是下一页。
+  if (captureTimer && captureAt <= at + 50) return;
   if (captureTimer) clearTimeout(captureTimer);
+  captureAt = at;
   captureTimer = setTimeout(() => {
     captureTimer = null;
+    captureAt = 0;
     flushBatch().catch(() => {});
   }, delayMs);
 }
@@ -405,21 +456,47 @@ async function flushBatch(force = false) {
   }
 
   for (const [windowId, evs] of groups) {
-    try {
-      // 批次里混有跨页跳转时，以落地页所属标签页为准（它的画面才是这组想要的）
-      const anchor = evs.find((e) => e.type === "nav") || evs[0];
-      // nav 是"整页快照"，同站内换个路径也算到达这一页，按域名比对即可；
-      // 点击/输入要框住具体元素，必须比对到页面路径，跳走了就宁可不出图
-      const isNav = anchor.type === "nav";
-      const dataUrl = await grabVisible(windowId, anchor.tabId, anchor.url, isNav);
-      if (!dataUrl) continue;
-      const stamp = Date.now();
-      const name = `${DOWNLOAD_DIR}/${String(evs[0].seq).padStart(3, "0")}_${stamp}.png`;
-      await chrome.downloads.download({ url: dataUrl, filename: name, saveAs: false });
-      for (const ev of evs) ev.shot = name;
-    } catch (e) {
-      // 截图失败不影响事件本身，shot 留空，pipeline 会报"缺少截图"
-      console.warn("[auto-tutorial] capture failed:", e);
+    // 一批事件共用一张截图，但批里如果夹着"到达新页面"，前后就属于不同页面：
+    // 共用一张图必然有人错位（比如点「返回首页」时，详情页那一步被贴上首页的图）。
+    // 按 nav 切块，每块各抓一张、各自校验自己那一页。
+    const chunks = [];
+    let cur = [];
+    for (const ev of evs) {
+      if (ev.type === "nav") {
+        if (cur.length) chunks.push(cur);
+        chunks.push([ev]);
+        cur = [];
+      } else {
+        cur.push(ev);
+      }
+    }
+    if (cur.length) chunks.push(cur);
+
+    let firstChunk = true;
+    for (const chunk of chunks) {
+      // captureVisibleTab 每窗口每秒只有约 2 次配额，块之间错开一点
+      if (!firstChunk) await new Promise((r) => setTimeout(r, 550));
+      firstChunk = false;
+      try {
+        const anchor = chunk[0];
+        // 所有块都按"页面路径"精确校验：真跳到别的页了，这一块就不出图，
+        // 宁可留空让 pipeline 出占位图，也不把红框画到错误页面上
+        let dataUrl = await grabVisible(windowId, anchor.tabId, anchor.url, false);
+        if (!dataUrl) {
+          // 输入法逐字上屏时会连着触发好几次抓图，撞上每窗口每秒 2 次的配额；
+          // 稍等再补一次，否则截图会停在倒数第二帧（比如只拍到「软件工程」少了「测试」）
+          await new Promise((r) => setTimeout(r, 600));
+          dataUrl = await grabVisible(windowId, anchor.tabId, anchor.url, false);
+        }
+        if (!dataUrl) continue;
+        const stamp = Date.now();
+        const name = `${DOWNLOAD_DIR}/${String(anchor.seq).padStart(3, "0")}_${stamp}.png`;
+        await chrome.downloads.download({ url: dataUrl, filename: name, saveAs: false });
+        for (const ev of chunk) ev.shot = name;
+      } catch (e) {
+        // 截图失败不影响事件本身，shot 留空，pipeline 会报"缺少截图"
+        console.warn("[auto-tutorial] capture failed:", e);
+      }
     }
   }
   schedulePersist();
@@ -479,6 +556,12 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.kind === "toggle-recording") {
     // 面板按钮：没在录就开录，在录就结束并导出
     (recording ? stopRecording() : startRecording()).catch(() => {});
+    return;
+  }
+
+  if (msg.kind === "resume-recording") {
+    // 面板按钮：接着上次中断的录制继续（不清空已有事件）
+    if (!recording) startRecording(true).catch(() => {});
     return;
   }
 

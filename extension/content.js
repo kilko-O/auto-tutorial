@@ -158,14 +158,21 @@ function rectOf(el) {
 function fieldBox(el) {
   const field = el && el.closest ? el.closest("input, textarea, select") : null;
   if (!field) return rectOf(el);
+  const own = rectOf(field);
+  // 输入框本身已经有高度（带 padding 的现代表单），就直接用它的矩形。
+  // 再往上找会取到"输入框 + 按钮 + 一行空白"的整行容器，红框会宽得离谱。
+  if (own && own.h >= 28) return own;
   let cur = field;
-  let best = rectOf(field);
+  let best = own;
   for (let i = 0; i < 3 && cur.parentElement; i++) {
     const r = rectOf(cur.parentElement);
-    if (r && r.h >= 28 && r.h <= 64 && (!best || r.w >= best.w)) best = r;
+    // 包装容器只在"比输入框宽不太多"时才有意义，否则那是整行布局，不是这个框
+    if (r && r.h >= 28 && r.h <= 64 && (!own || r.w <= own.w * 1.8) && (!best || r.w >= best.w)) {
+      best = r;
+    }
     cur = cur.parentElement;
   }
-  return best || rectOf(field);
+  return best || own;
 }
 
 // 取元素的"人话名字"：优先无障碍标签、占位符，其次关联的 <label>，
@@ -173,13 +180,11 @@ function fieldBox(el) {
 function labelOf(el) {
   if (!el || !el.getAttribute) return "";
 
-  const attr =
-    el.getAttribute("aria-label") ||
-    el.getAttribute("placeholder") ||
-    el.getAttribute("title") ||
-    el.getAttribute("alt");
-  if (attr) return clean(attr);
+  const aria = el.getAttribute("aria-label");
+  if (aria) return clean(aria);
 
+  // 表单里 <label for="q">课程搜索</label> 的名字比 placeholder 的整句提示更好用，
+  // 优先取它；placeholder 退到后面兜底
   if (el.id) {
     try {
       const bound = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
@@ -188,6 +193,12 @@ function labelOf(el) {
       // 极老浏览器没有 CSS.escape，忽略
     }
   }
+
+  const attr =
+    el.getAttribute("placeholder") ||
+    el.getAttribute("title") ||
+    el.getAttribute("alt");
+  if (attr) return clean(attr);
 
   const wrapper = typeof el.closest === "function" ? el.closest("label") : null;
   if (wrapper && textOf(wrapper)) return textOf(wrapper);
@@ -261,12 +272,29 @@ function requestPrefetch() {
   }
 }
 
-// 鼠标点击和"回车提交/回车打开链接"都会触发页面跳转，两种情况都要在跳走之前抢拍
+// 鼠标点击和"回车提交/回车打开链接"都会触发页面跳转，两种情况都要在跳走之前抢拍。
+// 回车本身也值得记一步：在输入框里回车是"提交/搜索"，会跟着一次页面跳转；
+// 聚焦在按钮/链接上回车则等价于一次点击，交给 click 记，别重复成步。
 document.addEventListener("pointerdown", requestPrefetch, true);
 document.addEventListener(
   "keydown",
   (e) => {
-    if (e.key === "Enter") requestPrefetch();
+    if (e.key !== "Enter" || e.repeat) return;
+    requestPrefetch();
+    if (!recording) return;
+    const el = e.target;
+    const tag = (el && el.tagName) || "";
+    if (!/^(INPUT|TEXTAREA)$/.test(tag)) return;
+    const r = fieldBox(el) || {};
+    send("key", {
+      x: r.x ?? 0,
+      y: r.y ?? 0,
+      w: r.w ?? 0,
+      h: r.h ?? 0,
+      tag: tag.toLowerCase(),
+      label: labelOf(el),
+      value: "Enter",
+    });
   },
   true
 );
@@ -324,7 +352,10 @@ document.addEventListener(
     const el = e.target;
     if (!el || !el.tagName) return;
     if (!/^(INPUT|TEXTAREA)$/.test(el.tagName)) return;
-    if (el.type === "checkbox" || el.type === "radio" || el.type === "hidden") return;
+    // 文件选择框不走打字这条路径：选文件由 change 单独上报（带文件名）
+    if (el.type === "checkbox" || el.type === "radio" || el.type === "hidden" || el.type === "file") {
+      return;
+    }
 
     clearTimeout(inputTimers.get(el));
     inputTimers.set(
@@ -347,6 +378,15 @@ document.addEventListener(
   true
 );
 
+// 文件选择框只留文件名：浏览器给的是 C:\fakepath\作业.pdf 这种假路径，写进教程没意义
+function fileNamesOf(el) {
+  const files = Array.from(el.files || []);
+  if (!files.length) return "";
+  const names = files.map((f) => (f && f.name) || "").filter(Boolean);
+  if (!names.length) return "";
+  return names.length > 1 ? `${names[0]} 等 ${names.length} 个文件` : names[0];
+}
+
 // change 在输入框失焦 / 选择项改动 / 勾选时触发，对应"完成这一步操作"的时刻
 document.addEventListener(
   "change",
@@ -357,12 +397,15 @@ document.addEventListener(
 
     const r = fieldBox(el) || {};
     const isCheck = el.type === "checkbox" || el.type === "radio";
+    const isFile = el.type === "file";
 
     let type = "input";
     let value = "";
     if (isCheck) {
       type = "click";
       value = el.checked ? "勾选" : "取消勾选";
+    } else if (isFile) {
+      value = fileNamesOf(el);
     } else if (el.tagName === "SELECT") {
       const opt = el.options && el.options[el.selectedIndex];
       value = opt ? opt.text : String(el.value || "");
@@ -375,7 +418,7 @@ document.addEventListener(
       y: r.y ?? 0,
       w: r.w ?? 0,
       h: r.h ?? 0,
-      tag: el.tagName ? el.tagName.toLowerCase() : "",
+      tag: isFile ? "file" : el.tagName ? el.tagName.toLowerCase() : "",
       label: labelOf(el),
       value: value.replace(/\s+/g, " ").trim().slice(0, 30),
     });

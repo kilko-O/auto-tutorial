@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 MERGE_WINDOW_MS = 1500
-VALID_TYPES = ("click", "input")
+VALID_TYPES = ("click", "input", "key")
 
 CHECK_ON = "勾选"
 CHECK_OFF = "取消勾选"
@@ -70,6 +70,7 @@ def _input_noun(label: str) -> str:
 
 TAG_FALLBACK = {
     "input": "输入框",
+    "file": "文件选择框",
     "select": "下拉框",
     "button": "按钮",
     "a": "链接",
@@ -80,6 +81,30 @@ TAG_FALLBACK = {
 }
 
 
+# 明显是"多个控件文案拼起来"的信号词
+_AGG_HINT = re.compile(r"发送验证码|获取验证码|请输入|请填写|请设置|免费领取|立即下载")
+
+# 只是分隔符的短段，如「软件工程实践 · 课程主页」里的「·」，不算一个文案段。
+# 注意不要把中文逗号句号当成分隔：placeholder「在这里输入，然后按 Enter」会被切成三段误判。
+_AGG_SEP = re.compile(r"\s*[·•|]\s*")
+
+
+def looks_aggregated(text: str) -> bool:
+    """判断一段文字是否是把多个控件文案拼在一起（容器 innerText 的典型形态）。
+
+    只按空格段数一刀切会把中文标题、输入框 placeholder 全误判成聚合文案，
+    成文里就只剩「链接」「输入框」这种空话，所以这里要求出现拼接信号词，
+    或者三段以上且每段都很短（「登录 注册 帮助」这种导航拼接）。
+    """
+    t = str(text or "").strip()
+    segs = [s for s in _AGG_SEP.sub(" ", t).split(" ") if s]
+    if len(segs) < 2:
+        return False
+    if _AGG_HINT.search(t):
+        return True
+    return len(segs) >= 3 and sum(len(s) for s in segs) / len(segs) <= 8
+
+
 def normalize_label(text: str) -> str:
     """去掉协议书名号、压缩空白、超长截断；纯数字/序号或多段聚合文本视为无效标签。"""
     t = str(text or "")
@@ -88,12 +113,21 @@ def normalize_label(text: str) -> str:
     t = re.sub(r"\s+", " ", t).strip()
     if re.fullmatch(r"[\d\s]+", t):
         return ""
-    # 容器把多个输入框/按钮的文字拼在一起（如「+86 发送验证码 请输入验证码」），不是元素名
-    if len([s for s in t.split(" ") if s]) >= 2:
+    if looks_aggregated(t):
+        return ""
+    # placeholder 常被写成整句操作提示（「在这里输入，然后按 Enter」），那不是元素的名字
+    if len(t) >= 12 and re.search(r"按\s*Enter|回车|然后|在此输入|格式为", t):
         return ""
     if len(t) > LABEL_MAX:
         t = t[:LABEL_MAX].rstrip() + "…"
     return t
+
+
+def _file_name(value: str) -> str:
+    """文件选择框的值只留文件名：浏览器给的常常是 C:\\fakepath\\steps.json 这种假路径。"""
+    t = str(value or "").strip()
+    t = re.sub(r"^[A-Za-z]:\\fakepath\\", "", t, flags=re.IGNORECASE)
+    return t.replace("\\", "/").split("/")[-1] if ("/" in t or "\\" in t) else t
 
 
 def fallback_label(tag: str) -> str:
@@ -134,6 +168,10 @@ class Step:
     suspect: bool = False
     # 复核页人工调整后的红框（裁剪图相对物理像素 [x0,y0,x1,y1]）；空表示按元素几何重算
     box: list[int] = field(default_factory=list)
+    # 这一步要不要红框：整页快照、自己补的图往往不需要框，只要序号；复核页可逐张开关
+    box_on: bool = True
+    # 这一步的图是"缺图占位图"（录制时没抢到），复核页应当给空画布让用户换图/调框
+    placeholder: bool = False
 
     @property
     def action_text(self) -> str:
@@ -146,6 +184,14 @@ class Step:
 
         if self.kind == "nav":
             return f"打开【{self.label}】页面" if self.label else "打开新页面"
+
+        if self.kind == "key":
+            key = self.value or "Enter"
+            return f"在【{self.label}】按下 {key}" if self.label else f"按下 {key}"
+
+        if self.tag == "file":
+            name = str(self.value or "").strip()
+            return f"选择文件【{name}】" if name else "点击文件选择框"
 
         if self.tag == "select":
             option = self.value or self.label
@@ -187,6 +233,8 @@ class Step:
             "mosaics": self.mosaics,
             "suspect": self.suspect,
             "box": self.box,
+            "box_on": self.box_on,
+            "placeholder": self.placeholder,
             "text": self.action_text,
         }
 
@@ -216,16 +264,26 @@ def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_
         kind = _event_kind(event)
         raw_label = normalize_label(event.get("label", ""))
         label = raw_label or fallback_label(event.get("tag", ""))
+        raw_tag = str(event.get("tag", "") or "").lower()
         value = str(event.get("value", "") or "")
+        if raw_tag == "file":
+            value = _file_name(value)
 
         if steps and _can_merge(steps[-1], event, label, window_ms):
             last = steps[-1]
             last.count += 1
             last.ts = int(event.get("ts", last.ts))
-            if raw_label:
-                last.labels.append(raw_label)
             if shot:
                 last.image = shot
+                # 渲染优先用 source，两个字段必须一起走，
+                # 否则合并后的步骤一直用第一张（点击前的空输入框）
+                last.source = shot
+            # 回车后浏览器会补一次"点击提交按钮"和一次输入框 change，
+            # 两者都只是回声：保留最后一张截图，但不改「按下 Enter」的文案与红框位置
+            if last.kind == "key":
+                continue
+            if raw_label:
+                last.labels.append(raw_label)
             # 合并后按"最后一次操作"定位与截图；
             # 几何（坐标+宽高）作为整体保留：只有新事件读到了完整有效矩形才覆盖，
             # 避免隐藏复选框这类 0×0 / 缺坐标事件把上一条可见元素的框冲偏
@@ -244,7 +302,15 @@ def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_
                     last.label = raw_label
             elif kind == "input":
                 last.kind = "input"
-                if value:
+                if raw_tag == "file":
+                    # 文件选择框：保持 file 语义和干净的文件名
+                    last.tag = "file"
+                    if value:
+                        last.value = value
+                elif last.tag == "file":
+                    # 已经是文件选择框，后面那条 C:\fakepath\xxx 的 input 事件别覆盖文案
+                    pass
+                elif value:
                     last.value = value
                 if raw_label:
                     last.label = raw_label
@@ -280,8 +346,8 @@ def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_
         if step.kind == "click" and step.count >= 2 and _looks_like_captcha(step):
             step.label = CAPTCHA_LABEL
         # 输入类步骤不留具体填写值：密码打码，其余清空；
-        # 下拉选项本身就是教程要展示的选择结果，保留选项文字
-        if step.kind == "input" and step.tag != "select":
+        # 下拉选项/文件名本身就是教程要展示的结果，保留
+        if step.kind == "input" and step.tag not in ("select", "file"):
             step.value = "••••••" if _is_password_label(step.label) else ""
         # 通用容器 + 读不到元素名 + 退回经验大框：疑似点在空白处的游离点击，复核页标黄
         step.suspect = (
@@ -294,6 +360,42 @@ def build_steps(events: Iterable[dict[str, Any]], window_ms: int = MERGE_WINDOW_
     # 跨页跳转：每到达一个新页面都插一步"打开【页面标题】"，
     # 否则"从搜索引擎点进官网"这种关键一步在教程里会消失
     steps = _insert_nav_steps(events, steps)
+
+    # 回车这一步的截图必然是"按下之后"抓的：表单真的提交了，页面已经跳走，
+    # 抓到的就是新页面，红框按输入框的坐标一画就落到别的元素上。
+    # 回车本身没有可见的画面变化，「已经填好内容的输入框」上一帧就是它该有的样子，直接沿用。
+    for i, step in enumerate(steps):
+        if step.kind != "key":
+            continue
+        prev = next((s for s in reversed(steps[:i]) if s.kind != "nav"), None)
+        if prev and prev.source and prev.url == step.url:
+            step.source = prev.source
+            step.image = prev.image
+
+    # 点击后页面立刻跳走、抢拍没赶上，这一步就没有图；后面的「打开【新页面】」
+    # 是跳转后的画面，红框按点击前的坐标画上去必然错位。改用点击前那一帧：
+    # 链接还在原位置，红框对得上，读者也能看到"从哪一步进来"。
+    for i, step in enumerate(steps):
+        if step.kind != "click" or step.source:
+            continue
+        nxt = steps[i + 1] if i + 1 < len(steps) else None
+        if not (
+            nxt is not None
+            and nxt.kind == "nav"
+            and nxt.source
+            and step.url
+            and nxt.url
+            and nxt.url != step.url
+            and 0 <= nxt.ts - step.ts <= 3000
+        ):
+            continue
+        prev = next(
+            (s for s in reversed(steps[:i]) if s.source and s.url == step.url and s.kind != "nav"),
+            None,
+        )
+        if prev:
+            step.source = prev.source
+            step.image = prev.image
 
     for i, step in enumerate(steps, start=1):
         step.index = i
@@ -346,10 +448,44 @@ def _nav_step(event: dict[str, Any], prev: "Step | None") -> "Step | None":
 
 def _insert_nav_steps(events, steps: list[Step]) -> list[Step]:
     """按时间把"到达页面"插进步骤时间线，保持教程和真实操作顺序一致。"""
+    raw = list(events)
     navs = sorted(
-        (e for e in events if e.get("type") == "nav"),
+        (e for e in raw if e.get("type") == "nav"),
         key=lambda e: int(e.get("ts", 0) or 0),
     )
+    # 录制刚开始那一瞬，用户切过去的别的标签页也会被记成"到达页面"：这些标签页
+    # 在整个录制里只出现这一次、后面没有任何操作，不是教程的起点，留着会让教程
+    # 开头连着冒出「打开【江科大】」「打开【教学科研单位】」这种莫名其妙的步骤。
+    # 判定：出现在第一次真实操作之前，且这个标签页全程只出现一次。
+    first_action_ts = min(
+        (int(e.get("ts", 0) or 0) for e in raw if e.get("type") in VALID_TYPES),
+        default=None,
+    )
+    tab_seen: dict[Any, int] = {}
+    for e in raw:
+        k = e.get("tabId")
+        tab_seen[k] = tab_seen.get(k, 0) + 1
+    navs = [
+        n
+        for n in navs
+        if not (
+            (first_action_ts is None or int(n.get("ts", 0) or 0) <= first_action_ts)
+            and tab_seen.get(n.get("tabId"), 0) <= 1
+        )
+    ]
+    # 录制中途切到别的标签页，那一页的加载也会被记成"到达页面"（比如顺手打开的 B 站）。
+    # 这类导航有两个特征：没截到图、这个标签页全程只出现这一次，
+    # 而且前面 3 秒内没有任何点击 —— 真正的"点链接打开的新页"总是紧跟一次点击。
+    click_ts = [int(e.get("ts", 0) or 0) for e in raw if e.get("type") == "click"]
+    navs = [
+        n
+        for n in navs
+        if not (
+            tab_seen.get(n.get("tabId"), 0) <= 1
+            and not _basename(n.get("shot", ""))
+            and not any(0 <= int(n.get("ts", 0) or 0) - c <= 3000 for c in click_ts)
+        )
+    ]
     if not navs:
         return steps
 
@@ -421,6 +557,10 @@ def _can_merge(prev: Step, event: dict[str, Any], label: str, window_ms: int) ->
     # 勾选动作的 click 与 change 是同一次操作，跨类型合并
     if prev.kind == "check" or kind == "check":
         return True
+    # 表单里回车提交，浏览器会把 Enter 转成对提交按钮的一次点击；
+    # 紧接着的 click / input 是同一个操作的回声，不能再单独成步
+    if prev.kind == "key" and kind in ("click", "input") and 0 <= gap <= 300:
+        return True
     # 点进输入框、随后在同一个框里输入，即使间隔稍长也合成一步
     if prev.kind == "click" and kind == "input":
         if (label and prev.label == label) or _same_field(prev, event):
@@ -471,6 +611,13 @@ def steps_from_dicts(payload: list[dict[str, Any]]) -> list[Step]:
                 mosaics=list(d.get("mosaics") or []),
                 suspect=bool(d.get("suspect", False)),
                 box=[int(v) for v in (d.get("box") or [])][:4],
+                # 老数据没这个字段（或值是 null）：整页快照和手动补的图默认不画框，其余照旧画
+                box_on=(
+                    bool(d.get("box_on"))
+                    if isinstance(d.get("box_on"), bool)
+                    else str(d.get("kind", "click") or "click") not in ("nav", "manual")
+                ),
+                placeholder=bool(d.get("placeholder", False)),
             )
         )
     for i, step in enumerate(steps, start=1):
@@ -486,6 +633,19 @@ def load_steps(path: str | Path) -> list[Step]:
     if not isinstance(data, list):
         raise ValueError("steps.json 格式不对：应当是数组或含 steps 数组的对象")
     return steps_from_dicts(data)
+
+
+def load_steps_document(path: str | Path) -> tuple[str, list[Step]]:
+    """读复核页导出的 steps.json：返回（标题, 步骤）。
+
+    复核页导出的是 {"title": …, "steps": [...]}；老文件是纯数组，没有标题。
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        return str(data.get("title") or ""), steps_from_dicts(list(data.get("steps") or []))
+    if not isinstance(data, list):
+        raise ValueError("steps.json 格式不对：应当是数组或含 steps 数组的对象")
+    return "", steps_from_dicts(data)
 
 
 # 画面差异去重：相邻两步截图平均灰度差小于阈值时视为重复帧
@@ -527,8 +687,9 @@ def dedupe_similar_frames(
     shots_dir = Path(shots_dir)
     kept: list[Step] = []
     for step in steps:
-        # 落地页步骤不是"点了同一个控件"，不参与重复帧合并
-        if step.kind == "nav":
+        # 落地页步骤不是"点了同一个控件"，不参与重复帧合并；
+        # 回车步骤的文案与前一帧刻意不同，也不能被合并掉
+        if step.kind in ("nav", "key"):
             kept.append(step)
             continue
         if kept and step.source:
@@ -537,6 +698,9 @@ def dedupe_similar_frames(
                 diff = _frame_diff(shots_dir / prev.source, shots_dir / step.source)
                 if diff < threshold:
                     prev.count += step.count
+                    # 两张图几乎一样时留下更晚的那张：点输入框的空框 vs 打完字的框
+                    prev.image = step.image
+                    prev.source = step.source
                     for lb in step.labels:
                         if lb and lb not in prev.labels:
                             prev.labels.append(lb)

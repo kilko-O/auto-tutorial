@@ -15,6 +15,7 @@
   #toggle { background: #d93025; color: #fff; }
   #toggle.on { background: #374151; }
   #export { background: #e5e7eb; color: #111827; margin-top: 8px; }
+  #resume { background: #fde68a; color: #92400e; margin-top: 8px; display: none; }
   .tip { margin-top: 10px; color: #9ca3af; font-size: 12px; }
   .warn { margin-top: 10px; padding: 8px 10px; border-radius: 6px;
           background: #fef3c7; color: #92400e; font-size: 12px; display: none; }
@@ -26,9 +27,10 @@
   <div class="status"><span id="dot" class="dot"></span><span id="state">未录制</span></div>
   <div id="count" class="count"></div>
   <button id="toggle" type="button">开始录制</button>
+  <button id="resume" type="button">继续上次录制</button>
   <button id="export" type="button">导出 events.json</button>
   <div id="warn" class="warn"></div>
-  <div class="tip">结束录制会自动把 events.json 和截图下载到“下载/auto-tutorial/”。</div>
+  <div class="tip">结束录制会自动把 events.json 和截图下载到“下载/auto-tutorial/”。中断过的话用「继续上次录制」接着录，不会清掉前面的步骤。</div>
   <script src="popup.js"></script>
 </body>
 </html>

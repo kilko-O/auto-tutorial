@@ -19,6 +19,10 @@ const actionListeners = [];
 const messageListeners = [];
 const captureCalls = [];
 const tabListeners = { created: [], activated: [], updated: [] };
+// 浏览器生命周期：模拟"浏览器重启"和"关掉最后一个窗口"
+const startupListeners = [];
+const windowRemovedListeners = [];
+const windowList = [{ id: 9 }];
 // tabs.query({url:[...]}) 时候看到的"已打开网页"，用来验证开始录制会给这些页面补注脚本
 const openTabs = [
   { id: 1, windowId: 9, url: "https://jw.example.edu/1" },
@@ -89,7 +93,14 @@ globalThis.chrome = {
       return downloads.length;
     },
   },
-  runtime: { onMessage: { addListener: (fn) => messageListeners.push(fn) } },
+  runtime: {
+    onMessage: { addListener: (fn) => messageListeners.push(fn) },
+    onStartup: { addListener: (fn) => startupListeners.push(fn) },
+  },
+  windows: {
+    getAll: async () => windowList.slice(),
+    onRemoved: { addListener: (fn) => windowRemovedListeners.push(fn) },
+  },
 };
 
 vm.runInThisContext(BG, { filename: "background.js" });
@@ -273,6 +284,42 @@ function prefetch(sender) {
     problems.push("判定为残留后仍继续记录事件");
   }
 
+  // 中断后「继续上次录制」：已有事件不能被清掉，序号要接着往下排
+  storage.events = [
+    { seq: 1, type: "click", url: "https://jw.example.edu/1", label: "旧一", shot: "", ts: 1 },
+    { seq: 2, type: "click", url: "https://jw.example.edu/1", label: "旧二", shot: "", ts: 2 },
+  ];
+  storage.recording = false;
+  await globalThis.init(); // 相当于扩展重新打开：内存里拿到这 2 条旧事件
+  await sleep(60);
+  for (const fn of messageListeners) fn({ kind: "resume-recording" }, TAB1);
+  await sleep(120);
+  if (!storage.recording) problems.push("点「继续上次录制」没有进入录制状态");
+  if ((storage.events || []).length !== 2) problems.push("继续录制把已有事件清空了");
+  emit(TAB1, "click", "续录后的一条", 200, 300);
+  await sleep(300);
+  const resumed = (storage.events || []).slice(-1)[0] || {};
+  if (resumed.seq !== 3) problems.push(`续录后序号没有接上（实际 ${resumed.seq}）`);
+
+  // 关浏览器重开：不该还显示"录制中"，但事件要留着能续录
+  for (const fn of messageListeners) fn({ kind: "resume-recording" }, TAB1);
+  await sleep(120);
+  if (!storage.recording) problems.push("准备浏览器重启用例时没能进入录制");
+  for (const fn of startupListeners) await fn();
+  await sleep(60);
+  if (storage.recording) problems.push("浏览器重启后录制状态没有结束");
+  if (!(storage.events || []).length) problems.push("浏览器重启把事件清空了，没法续录");
+
+  // 关掉最后一个窗口（Edge 后台常驻时不触发 onStartup）：也要立刻结束录制
+  for (const fn of messageListeners) fn({ kind: "resume-recording" }, TAB1);
+  await sleep(120);
+  windowList.length = 0;
+  for (const fn of windowRemovedListeners) await fn();
+  await sleep(60);
+  if (storage.recording) problems.push("窗口全关后录制状态没有结束");
+  if (!(storage.events || []).length) problems.push("窗口全关把事件清空了");
+  windowList.push({ id: 9 });
+
   if (problems.length) {
     console.log("FAIL");
     problems.forEach((p) => console.log(" -", p));
@@ -280,4 +327,5 @@ function prefetch(sender) {
   }
   console.log("PASS：10 条事件（含 2 条 nav 落地页）/ 9 张截图 / 1 份导出；开始录制补注脚本、"
     + "点击前抢拍复用、追踪参数不误丢、切走标签页临时切回补拍、跳转后不误标、tabs 兜底登记导航、"
-    + "重启恢复录制、心跳过期判定均正确");})();
+    + "重启恢复录制、心跳过期判定、继续上次录制、关闭浏览器与关掉最后一个窗口自动收尾均正确");
+})();

@@ -5,6 +5,7 @@ const dotEl = document.getElementById("dot");
 const stateEl = document.getElementById("state");
 const countEl = document.getElementById("count");
 const toggleEl = document.getElementById("toggle");
+const resumeEl = document.getElementById("resume");
 const exportEl = document.getElementById("export");
 const warnEl = document.getElementById("warn");
 
@@ -13,15 +14,26 @@ const RESTRICTED = /^(edge|chrome|about|devtools|extension|view-source):/;
 
 let recording = false;
 let count = 0;
+// 上次的记录还没导出就点「开始录制」会把它清掉，先让按钮变成一次确认
+let confirmNew = false;
 
 function render() {
   dotEl.className = recording ? "dot on" : "dot";
   stateEl.textContent = recording ? "录制中" : "未录制";
-  toggleEl.textContent = recording ? "结束录制并导出" : "开始录制";
-  toggleEl.style.background = recording ? "#374151" : "#d93025";
+  if (!recording && count > 0 && confirmNew) {
+    toggleEl.textContent = `再点一次 · 清空 ${count} 条重新录`;
+    toggleEl.style.background = "#b45309";
+  } else {
+    toggleEl.textContent = recording ? "结束录制并导出" : "开始录制";
+    toggleEl.style.background = recording ? "#374151" : "#d93025";
+  }
   exportEl.disabled = count === 0;
   exportEl.style.opacity = count === 0 ? ".5" : "1";
   exportEl.style.cursor = count === 0 ? "not-allowed" : "pointer";
+  // 上次录到一半中断（等验证码超时、关浏览器）：给一个接着录的入口，别让前面的步骤白丢
+  const canResume = !recording && count > 0;
+  resumeEl.style.display = canResume ? "block" : "none";
+  resumeEl.textContent = `继续上次录制（已有 ${count} 条）`;
 }
 
 async function refresh() {
@@ -53,11 +65,25 @@ toggleEl.addEventListener("click", async () => {
     await chrome.runtime.sendMessage({ kind: "toggle-recording" });
     // 结束录制会触发下载，面板随后失效
     window.close();
-  } else {
-    if (!(await checkPage())) return;
-    await chrome.runtime.sendMessage({ kind: "toggle-recording" });
-    await refresh();
+    return;
   }
+  if (!(await checkPage())) return;
+  // 还有没导出的记录时，第一次点击只把按钮切成"再点一次"，避免手快把上次的步骤清空
+  if (count > 0 && !confirmNew) {
+    confirmNew = true;
+    render();
+    return;
+  }
+  confirmNew = false;
+  await chrome.runtime.sendMessage({ kind: "toggle-recording" });
+  await refresh();
+});
+
+resumeEl.addEventListener("click", async () => {
+  confirmNew = false;
+  if (!(await checkPage())) return;
+  await chrome.runtime.sendMessage({ kind: "resume-recording" });
+  await refresh();
 });
 
 exportEl.addEventListener("click", async () => {
