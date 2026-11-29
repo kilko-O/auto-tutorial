@@ -106,6 +106,14 @@ def build_from_steps(doc: dict) -> dict:
     return {"ok": True, "steps": len(saved), "missing": missing}
 
 
+class StudioServer(ThreadingHTTPServer):
+    """Windows 上 allow_reuse_address 会让"端口已被占用"也绑定成功，
+    两个实例抢同一端口、只有一个能收请求。关掉它，冲突才真的能被发现。"""
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AutoTutorialStudio"
 
@@ -184,23 +192,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"截图目录不存在：{shots}")
         return 1
     out.mkdir(parents=True, exist_ok=True)
-    STATE.update(shots=str(shots), out=str(out), events=str(events), port=args.port)
 
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except OSError as exc:
-        print(f"端口 {args.port} 起不来（{exc}），换一个：--port 8767")
+    # 端口被占就自动往后顺延：别人机器上 8766 常被别的程序占着，
+    # 直接退出会让人以为"脚本坏了"，其实只是端口冲突。
+    server = None
+    port = args.port
+    for p in range(args.port, args.port + 20):
+        try:
+            server = StudioServer(("127.0.0.1", p), Handler)
+            port = p
+            break
+        except OSError:
+            continue
+    if server is None:
+        print(f"端口 {args.port}-{args.port + 19} 都被占用，请用 --port 换一段端口")
         return 1
+
+    STATE.update(shots=str(shots), out=str(out), events=str(events), port=port)
+    if port != args.port:
+        print(f"端口 {args.port} 被占用，改用 {port}"
+              f"（若上一个 start.cmd 窗口还开着，直接用它那个地址就行）")
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"本地服务已启动：http://127.0.0.1:{args.port}/")
+    print(f"本地服务已启动：http://127.0.0.1:{port}/")
     print(f"盯着：{events}")
     print(f"输出到：{out}")
 
     if events.exists():
         build_from_events()
-        print(f"复核页：http://127.0.0.1:{args.port}/")
+        print(f"复核页：http://127.0.0.1:{port}/")
         if not args.no_open:
-            webbrowser.open(f"http://127.0.0.1:{args.port}/")
+            webbrowser.open(f"http://127.0.0.1:{port}/")
     else:
         print("还没找到 events.json：录制一次、点「结束录制」导出后会自动成文。")
 
