@@ -198,7 +198,13 @@ def crop_and_mark(shot_path, step, out_path: str | Path, crop_size=None) -> Path
 
         saved = getattr(step, "box", None)
         if getattr(step, "box_on", False) and saved and len(saved) == 4:
-            vals = [int(round(float(v) * scale)) for v in saved]
+            # 复核页里的框画在「上一轮输出的整页图」上（默认宽 CROP_W），
+            # 所以只能按本轮输出宽度与那个基准的比值换算。
+            # 不能拿原始截图宽度算：整页快照常见 2549 宽，按 680/2549 缩放会把框压到 1/4，
+            # 框就整体跑到左上角去（用户看到的"红框位置不对"就是这个）。
+            prev_w = min(img.size[0], CROP_W) or CROP_W
+            k = snap_w / prev_w if prev_w else 1.0
+            vals = [int(round(float(v) * k)) for v in saved]
             x0, x1 = sorted((vals[0], vals[2]))
             y0, y1 = sorted((vals[1], vals[3]))
             cw, ch = snap.size
