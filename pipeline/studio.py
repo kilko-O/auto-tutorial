@@ -116,6 +116,8 @@ class StudioServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AutoTutorialStudio"
+    # 半开连接别一直占着线程；浏览器空闲久了会留下死 socket
+    timeout = 20
 
     def log_message(self, fmt, *args):  # 别刷屏
         pass
@@ -125,7 +127,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 明确告诉浏览器"这条连接用完就关"：HTTP/1.0 靠关连接表示结束，
+        # 浏览器若误以为可复用，闲置一阵后再请求就会 Failed to fetch
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         self.wfile.write(body)
 
     def _json(self, code: int, obj: dict):
@@ -133,6 +139,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path == "/api/ping":
+            self._json(200, {"ok": True, "port": STATE.get("port")})
+            return
         if path in ("/", ""):
             path = "/review.html"
         base = Path(STATE["out"]).resolve()
