@@ -246,10 +246,14 @@ def render_review(steps, out_path: str | Path, title: str, image_dir: str = "ste
   .btip.ok {{ color: #15803d; }}
   .btip.bad {{ color: #b91c1c; }}
   .btip code {{ background: #eef0f3; padding: 1px 5px; border-radius: 4px; }}
+  .srvbar {{ display: none; }}
+  .srvbar.bad {{ display: block; margin: 0 0 10px; padding: 8px 12px; font-size: 13px;
+                border: 1px solid #fca5a5; border-radius: 8px; background: #fef2f2; color: #991b1b; }}
 </style>
 </head>
 <body>
 <main>
+  <div id="srvbar" class="srvbar"></div>
   <input id="title" class="title" type="text" value="{escape(title)}" placeholder="教程标题">
   <p class="meta">共 {len(steps)} 个步骤 · 改标题、删步、调红框和打码都在这页做；改完点「保存并生成教程」直接重跑（需 studio.py 在跑），也可以导出 steps.json 再跑 run.py</p>
   <div class="toolbar">
@@ -739,37 +743,89 @@ document.getElementById('export').addEventListener('click', () => {{
 // 本地服务在旁边运行时（pipeline/studio.py），点一下就让 Python 直接重跑成文，不用再敲命令
 const buildBtn = document.getElementById('build');
 const buildTip = document.getElementById('buildtip');
-buildBtn.addEventListener('click', async () => {{
-  const doc = collectDoc();
-  buildBtn.disabled = true;
-  buildTip.className = 'btip';
-  buildTip.textContent = '正在生成教程…';
+
+// 页面开久了偶尔会失去连接：浏览器可能复用了服务端已关闭的空闲连接，或者服务窗口被关掉了。
+// 心跳只做两件事——真断了在顶部提示一句，恢复后自动消失。
+const srvBar = document.getElementById('srvbar');
+let pingFail = 0;
+async function pingServer() {{
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4000);
+  try {{
+    const r = await fetch('/api/ping?t=' + Date.now(), {{cache: 'no-store', signal: ac.signal}});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    await r.json();
+    pingFail = 0;
+    srvBar.className = 'srvbar';
+    srvBar.textContent = '';
+  }} catch (err) {{
+    pingFail += 1;
+    if (pingFail >= 2) {{
+      srvBar.className = 'srvbar bad';
+      srvBar.innerHTML = '本地服务连不上，正在自动重试… 如果一直不恢复，看一眼 start.cmd 那个窗口是否已经退出；'
+        + '重开后端口可能顺延，按窗口里打印的地址重新打开本页。页面里的改动还在，别急着关。';
+    }}
+  }} finally {{
+    clearTimeout(timer);
+  }}
+}}
+setInterval(pingServer, 10000);
+pingServer();
+
+async function postBuild(doc) {{
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 120000);
   try {{
     const res = await fetch('/api/build', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
       body: JSON.stringify(doc),
+      signal: ac.signal,
     }});
-    const info = await res.json();
-    if (info.ok) {{
-      buildTip.className = 'btip ok';
-      buildTip.innerHTML = '已重新成文（共 ' + info.steps + ' 步，' +
-        (info.missing ? info.missing + ' 步缺图' : '无缺图') +
-        '）· <a href="/tutorial.html" target="_blank">打开 tutorial.html</a> · ' +
-        '<a href="/tutorial.md" target="_blank">tutorial.md</a> · ' +
-        '<a href="/tutorial.docx" target="_blank">tutorial.docx</a>';
-    }} else {{
-      buildTip.className = 'btip bad';
-      buildTip.textContent = '生成失败：' + (info.error || '未知错误');
-    }}
-  }} catch (err) {{
-    buildTip.className = 'btip bad';
-    buildTip.innerHTML = '没连上本地服务（' + String(err && err.message || err) +
-      '）。用命令行起一次 <code>python pipeline\\studio.py --shots "截图目录"</code>，' +
-      '或用左边「导出」下载 steps.json 再手动跑 run.py。';
+    return await res.json();
   }} finally {{
-    buildBtn.disabled = false;
+    clearTimeout(timer);
   }}
+}}
+
+buildBtn.addEventListener('click', async () => {{
+  const doc = collectDoc();
+  buildBtn.disabled = true;
+  buildTip.className = 'btip';
+  buildTip.textContent = '正在生成教程…';
+  let info = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {{
+    try {{
+      info = await postBuild(doc);
+      lastErr = null;
+      break;
+    }} catch (err) {{
+      lastErr = err;
+      if (attempt === 0) {{
+        buildTip.textContent = '连接中断，正在重试一次…（步骤多、图大时第一次会慢一些）';
+        await new Promise((r) => setTimeout(r, 800));
+      }}
+    }}
+  }}
+  if (info && info.ok) {{
+    buildTip.className = 'btip ok';
+    buildTip.innerHTML = '已重新成文（共 ' + info.steps + ' 步，' +
+      (info.missing ? info.missing + ' 步缺图' : '无缺图') +
+      '）· <a href="/tutorial.html" target="_blank">打开 tutorial.html</a> · ' +
+      '<a href="/tutorial.md" target="_blank">tutorial.md</a> · ' +
+      '<a href="/tutorial.docx" target="_blank">tutorial.docx</a>';
+  }} else if (info) {{
+    buildTip.className = 'btip bad';
+    buildTip.textContent = '生成失败：' + (info.error || '未知错误');
+  }} else {{
+    buildTip.className = 'btip bad';
+    buildTip.innerHTML = '连不上本地服务（' + String(lastErr && lastErr.message || lastErr) +
+      '）。先看 start.cmd 窗口还在不在：在的话它会每隔 2 秒扫一遍 events.json，你可能只是关掉了浏览器标签；'
+      + '不在就重新运行它，端口可能顺延，按窗口打印的地址打开本页再点一次。'
+      + '也可以「导出 steps.json」后手动跑 run.py。';
+  }}
+  buildBtn.disabled = false;
 }});
 </script>
 </body>
