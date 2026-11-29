@@ -1,4 +1,4 @@
-"""一条命令常驻，把「录制 → 成文 → 复核 → 再成文」串起来
+r"""一条命令常驻，把「录制 → 成文 → 复核 → 再成文」串起来
 
     python pipeline\studio.py --shots "E:\auto-tutorial" --out output\latest
 

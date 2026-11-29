@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+pushd "%~dp0"
 
-rem 截图目录：扩展固定写在「下载目录\auto-tutorial」里
+rem Shots dir: the extension always writes events.json into "Downloads\auto-tutorial"
 set "SHOTS=%USERPROFILE%\Downloads\auto-tutorial"
 set "EXTRA="
 
@@ -15,14 +15,15 @@ if /i "%~2"=="--no-open" set "EXTRA=--no-open"
 
 where python >nul 2>&1
 if errorlevel 1 (
-  echo 没找到 python 命令。请先安装 Python 3.10+，安装时勾选 "Add python.exe to PATH"。
+  echo Python not found. Install Python 3.10+ and keep "Add python.exe to PATH" checked.
   pause
   exit /b 1
 )
 
-echo 截图目录：%SHOTS%
-echo 浏览器会打开 http://127.0.0.1:8766/ ，录制结束会自动成文；改完点「保存并生成教程」。
-echo 关掉这个窗口服务就停了。
+echo Shots dir: %SHOTS%
+echo Browser opens http://127.0.0.1:8766/ after start; recording builds the tutorial automatically.
+echo Edit in the review page, then click "Save and build".
+echo Keep this window open - closing it stops the service.
 echo.
 
 python pipeline\studio.py --shots "%SHOTS%" --out output\latest %EXTRA%
